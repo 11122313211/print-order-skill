@@ -1,5 +1,10 @@
 # PrintOps · 印刷订单 Skill
 
+[![CI](https://github.com/11122313211/print-order-skill/actions/workflows/ci.yml/badge.svg)](https://github.com/11122313211/print-order-skill/actions/workflows/ci.yml)
+[![Python 3.9+](https://img.shields.io/badge/Python-3.9%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
+[![Agent Skill](https://img.shields.io/badge/Agent%20Skill-SKILL.md-6f42c1)](printops/SKILL.md)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+
 > 把客户一句「我想印 500 份三折页」，变成一张**每个字段都有出处、并经人工确认**的订单交接单。
 
 本仓库是一个可直接安装的 agent skill（ZCode / 兼容 SKILL.md 约定的宿主均可加载）。
@@ -109,6 +114,20 @@ python printops/scripts/printops_cli.py reset                       # 删除订�
 
 宣传册 · 画册 · 单页 · 折页 · 名片 · 邀请函 · PVC 卡 · 吊牌 · 联单 · 信封封套 · 标签 ·
 包装盒 · 手提袋 · 纸杯 · 海报 · 喷画 · PVC 展板 · 数码快印
+
+## 本地校验与测试
+
+本仓库全部校验与测试均基于 Python 标准库（零第三方依赖），提交或打包前可在仓库根目录执行：
+
+```bash
+python validate-skills.py          # 校验 SKILL.md frontmatter 与正文引用的脚本/资源完整性
+python tests/smoke_test.py         # 运行零依赖冒烟测试（catalog / 完整订单流 / 多产品拆单 / terms）
+./publish.sh                       # 完整发布门禁：校验 + 上游对齐检查（如存在）+ 冒烟测试 + 打包 dist/printops.skill
+```
+
+## 更新日志
+
+版本迭代与上游引擎同步记录见 [CHANGELOG.md](CHANGELOG.md)。
 
 ## License
 
