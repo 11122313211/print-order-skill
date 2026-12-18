@@ -1,4 +1,4 @@
-# PrintOps v1.3.0 snapshot (upstream 11122313211/PrintOps@7226a25, synced 2026-11-01).
+# PrintOps v1.6.0 snapshot (upstream 11122313211/PrintOps@530c67f-dirty, synced 2026-12-18).
 """Deterministic, explainable local cost estimates. No network or supplier quotes."""
 from __future__ import annotations
 
@@ -10,24 +10,60 @@ from decimal import Decimal, ROUND_CEILING
 from pathlib import Path
 from typing import Any
 
-from pricing_schema import (DISCLAIMER, PRICING_SCHEMA_VERSION, decimal_value,
+from printops.pricing.schema import (DISCLAIMER, PRICING_SCHEMA_VERSION, decimal_value,
                             money, rate_basis, validate_rate_card)
-from unit_normalizer import dimension_values
-from domain_vocab import normalize_print_term
+from printops.domain.units import dimension_values
+from printops.domain.vocab import normalize_print_term
 
-DEFAULT_RATE_CARD = Path(__file__).resolve().parent / "rate_cards" / "cn-local-reference.json"
+from printops.runtime.paths import DEFAULT_RATE_CARD
 DRIVER_LABELS = {"quantity": "数量（有效正整数和单位）", "dimensions": "计价平面尺寸",
                  "material": "已标定材料及纸张克重", "printing": "印刷面数和颜色",
                  "pages": "页数（含封面）", "binding": "装订方式", "folding": "折页方式",
                  "boxStructure": "已标定盒型", "labelShape": "标签形状",
                  "adhesive": "标签胶型", "labelFormat": "标签交付形式（张装/卷装）",
-                 "install": "安装加工方式", "categoryRates": "此品类的成本参数"}
+                 "install": "安装加工方式", "categoryRates": "此品类的成本参数",
+                 "cupVolume": "纸杯容量档", "paperParts": "联单联数", "boardThickness": "板材厚度档"}
+
+
+_RATE_CARD_CACHE: dict[tuple[str, int, int], dict[str, Any]] = {}
+
+
+def _load_cached_rate_card(path: str | Path | None = None) -> dict[str, Any]:
+    resolved = Path(path or DEFAULT_RATE_CARD).resolve()
+    stat = resolved.stat()
+    cache_key = (str(resolved), stat.st_mtime_ns, stat.st_size)
+    cached = _RATE_CARD_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+    card = json.loads(resolved.read_text(encoding="utf-8"))
+    validate_rate_card(card)
+    if len(_RATE_CARD_CACHE) >= 8:
+        _RATE_CARD_CACHE.clear()
+    _RATE_CARD_CACHE[cache_key] = card
+    return card
 
 
 def load_rate_card(path: str | Path | None = None) -> dict[str, Any]:
-    card = json.loads(Path(path or DEFAULT_RATE_CARD).read_text(encoding="utf-8"))
-    validate_rate_card(card)
-    return card
+    return deepcopy(_load_cached_rate_card(path))
+
+
+def _norm_key(value: Any) -> str:
+    return re.sub(r"\s+", "", str(value or "")).lower()
+
+
+def _lookup_normalized(mapping: dict[str, Any] | None, raw_key: Any) -> tuple[str | None, Any]:
+    if not isinstance(mapping, dict):
+        return None, None
+    key_str = str(raw_key or "").strip()
+    if key_str in mapping:
+        return key_str, mapping[key_str]
+    target = _norm_key(key_str)
+    if not target:
+        return None, None
+    for k, v in mapping.items():
+        if _norm_key(k) == target:
+            return k, v
+    return None, None
 
 
 def _measurement(value: Any) -> tuple[Decimal, Decimal] | None:
@@ -76,15 +112,33 @@ def _quantity(order: dict[str, Any]) -> Decimal | None:
         return None
 
 
+_PAPER_ALIASES = {
+    "双铜版纸": "铜版纸",
+    "双面铜版纸": "铜版纸",
+    "双铜纸": "铜版纸",
+    "双铜": "铜版纸",
+    "单铜纸": "铜版纸",
+    "双胶纸": "胶版纸",
+    "道林纸": "胶版纸",
+}
+
+
 def _paper(text: Any, card: dict[str, Any]) -> tuple[str, Decimal | None, dict[str, Any]] | None:
     text = str(text or "").strip()
     # Substring matching does not turn an unknown substrate or generic paper
     # preference into a calibrated material.
     compact = re.sub(r"\s+", "", text)
+    for alias, target in _PAPER_ALIASES.items():
+        if compact.endswith(alias) and target in card["materials"]:
+            compact = compact[: -len(alias)] + target
+            break
     for name in sorted(card["materials"], key=len, reverse=True):
         rate = card["materials"][name]
         if "perKg" in rate:
-            match = re.fullmatch(r"(\d+(?:\.\d+)?)\s*(?:g/m²|g/m2|g|克)(?:/平方米)?" + re.escape(name), compact, re.I)
+            match = re.fullmatch(
+                r"(\d+(?:\.\d+)?)\s*(?:g(?:/(?:m[²2]|㎡|平方米))?|gsm|克(?:/(?:m[²2]|㎡|平方米))?)" + re.escape(name),
+                compact, re.I,
+            )
             if match and 20 <= Decimal(match[1]) <= 1000:
                 return name, Decimal(match[1]), rate
         elif compact == re.sub(r"\s+", "", name):
@@ -101,9 +155,13 @@ def _processes(value: Any) -> tuple[list[str], list[str]]:
 
 
 def estimate_order(order: dict[str, Any], *, rate_card: dict[str, Any] | None = None,
-                   as_of: date | None = None) -> dict[str, Any]:
-    card = deepcopy(rate_card) if rate_card is not None else load_rate_card()
-    validate_rate_card(card)
+                   as_of: date | None = None, _validated: bool = False) -> dict[str, Any]:
+    if rate_card is not None:
+        card = rate_card if _validated else deepcopy(rate_card)
+        if not _validated:
+            validate_rate_card(card)
+    else:
+        card = _load_cached_rate_card()
     today = as_of or date.today()
     product = str(order.get("productType") or "")
     category = card["categories"].get(product, {"supported": False, "requiredDrivers": ["categoryRates"]})
@@ -144,6 +202,10 @@ def estimate_order(order: dict[str, Any], *, rate_card: dict[str, Any] | None = 
         return finish("blocked")
     if not category.get("supported"):
         result["reason"] = "category_uncalibrated"
+        # Surface the card's own explanation for an uncalibrated category so
+        # users see the concrete gap instead of a bare engine reason code.
+        if isinstance(category.get("reason"), str) and category["reason"].strip():
+            result["reasonDetail"] = category["reason"]
         return finish("blocked")
     family = category["family"]
     specs = order.get("productSpecs") if isinstance(order.get("productSpecs"), dict) else {}
@@ -161,12 +223,38 @@ def estimate_order(order: dict[str, Any], *, rate_card: dict[str, Any] | None = 
             result["reason"] = "quantity_unit_incompatible"
             result["quantityValidation"] = {"receivedUnit": unit, "acceptedUnits": list(accepted_units), "converted": False}
         quantity = None
-    dims = _dimensions(order, family)
-    if dims:
-        covered.add("dimensions")
+    dims: tuple[Decimal, Decimal] | None = None
+    blank_area: Decimal | None = None
+    cup_volume = str(specs.get("cupVolume") or "")
+    if family == "cup":
+        # Cups price a calibrated capacity band: the blank area per cup is a
+        # hand-maintained rate-card fact, never inferred from a diameter.
+        matched_vol, blank = _lookup_normalized(category.get("cupSizes"), cup_volume)
+        if blank is not None and matched_vol is not None:
+            cup_volume = matched_vol
+            covered.add("cupVolume")
+            blank_area = decimal_value(blank["blankAreaM2"])
+        else:
+            missing.append(f"纸杯容量须为{' / '.join((category.get('cupSizes') or {}).keys())}；"
+                           f"收到“{cup_volume or '未填写'}”，请确认实际容量，不自动换算")
     else:
-        missing.append("展开/刀模平面尺寸（mm）" if family in {"box", "folded"} else "成品平面尺寸（mm）")
-    material_text = normalize_print_term("paper", specs.get("labelMaterial") if family == "label" else specs.get("displayMaterial") if family == "display" else order.get("paper"))
+        dims = _dimensions(order, family)
+        if dims:
+            covered.add("dimensions")
+        else:
+            missing.append("展开/刀模平面尺寸（mm）" if family in {"box", "folded"} else "成品平面尺寸（mm）")
+    raw_material = (
+        specs.get("labelMaterial") or order.get("paper")
+        if family == "label"
+        else specs.get("displayMaterial") or order.get("paper")
+        if family == "display"
+        else order.get("paper") or specs.get("cupMaterial")
+        if family == "cup"
+        else order.get("paper") or specs.get("bagMaterial")
+        if product == "手提袋"
+        else order.get("paper") or specs.get("cardStock") or ("PVC卡基" if product == "PVC卡" else "")
+    )
+    material_text = normalize_print_term("paper", raw_material)
     material = _paper(material_text, card)
     if material:
         covered.add("material")
@@ -215,17 +303,25 @@ def estimate_order(order: dict[str, Any], *, rate_card: dict[str, Any] | None = 
             unknown.append(f"装订未标定：{binding or '未填写'}")
         if binding == "骑马钉" and pages % 4:
             missing.append("骑马钉总页数须为4的倍数")
+    folding_canonical = ""
     if family == "folded":
-        folding = str(specs.get("folding") or "")
-        if folding in {"二折", "三折", "风琴折"}:
+        folding_aliases = {"对折": "二折", "荷包折": "三折", "包心折": "三折", "关门折": "三折"}
+        raw_folding = str(specs.get("folding") or "").strip()
+        folding_canonical = folding_aliases.get(raw_folding, raw_folding)
+        if folding_canonical in {"二折", "三折", "风琴折"}:
             covered.add("folding")
         else:
-            unknown.append(f"折页方式未标定：{folding or '未填写'}")
+            unknown.append(f"折页方式未标定：{raw_folding or '未填写'}")
     if family == "box":
-        if specs.get("boxStructure") in category.get("supportedStructures", []):
+        raw_struct = str(specs.get("boxStructure") or "").strip()
+        if not raw_struct and product == "手提袋":
+            raw_struct = "手提袋"
+        elif not raw_struct and product == "信封封套":
+            raw_struct = "信封"
+        if raw_struct in category.get("supportedStructures", []):
             covered.add("boxStructure")
         else:
-            unknown.append(f"盒型未标定：{specs.get('boxStructure') or '未填写'}")
+            unknown.append(f"盒型未标定：{raw_struct or '未填写'}")
     if family == "label":
         for key, allowed in {"labelShape": {"方形", "矩形", "圆形"}, "adhesive": {"普通胶", "永久胶"}, "labelFormat": {"张装"}}.items():
             if specs.get(key) in allowed:
@@ -238,17 +334,49 @@ def estimate_order(order: dict[str, Any], *, rate_card: dict[str, Any] | None = 
             covered.add("install")
         else:
             unknown.append(f"安装加工未标定：{install or '未填写'}")
+    board_spec: dict[str, Any] | None = None
+    if family == "display" and "boardThickness" in required:
+        thickness_text = str(specs.get("boardThickness") or "")
+        _, board_spec = _lookup_normalized(category.get("boardThicknesses"), thickness_text)
+        if board_spec is not None:
+            covered.add("boardThickness")
+        else:
+            unknown.append(f"板材厚度未标定：{thickness_text or '未填写'}")
+    form_parts = 0
+    if family == "form":
+        parts_text = str(specs.get("paperParts") or "")
+        form_parts = (category.get("paperParts") or {}).get(parts_text) or 0
+        if parts_text and form_parts:
+            covered.add("paperParts")
+        else:
+            unknown.append(f"联单联数未标定：{parts_text or '未填写'}")
     core = {"quantity", "dimensions", "material", "printing"}
-    if not core.issubset(covered) or (family == "booklet" and "pages" not in covered) or not print_rate:
+    if family == "cup":
+        core = {"quantity", "cupVolume", "material", "printing"}
+    if (not core.issubset(covered)
+            or (family == "booklet" and "pages" not in covered)
+            or (family == "form" and not form_parts)
+            or (family == "display" and "boardThickness" in required and board_spec is None)
+            or not print_rate):
         return finish("blocked")
-    width, height = dims
-    area = width * height / Decimal(1000000)
-    sheets = (pages / sides).to_integral_value(rounding=ROUND_CEILING) if family == "booklet" else Decimal(1)
+    if family == "cup":
+        width, height, area = None, None, blank_area
+        sheets = Decimal(1)
+    else:
+        width, height = dims
+        area = width * height / Decimal(1000000)
+        sheets = (Decimal(form_parts) if family == "form"
+                  else (pages / sides).to_integral_value(rounding=ROUND_CEILING) if family == "booklet" else Decimal(1))
     paper_area = quantity * area * sheets
     waste = decimal_value(category["wasteFactor"])
-    result["drivers"] = {"quantity": str(quantity), "unit": unit, "widthMm": str(width), "heightMm": str(height),
+    result["drivers"] = {"quantity": str(quantity), "unit": unit,
                          "areaM2PerSheet": str(area), "sheetsPerUnit": str(sheets), "printingSides": str(sides),
                          "pages": str(pages) if family == "booklet" else None, "printMode": mode, "wasteFactor": str(waste)}
+    if family == "cup":
+        result["drivers"]["cupVolume"] = cup_volume
+    else:
+        result["drivers"]["widthMm"] = str(width)
+        result["drivers"]["heightMm"] = str(height)
     rows = result["lineItems"]
 
     def add(code: str, name: str, amount: Decimal, basis: str, rate: dict[str, Any], qty: Decimal, rate_unit: str, unit_price: Decimal) -> None:
@@ -259,28 +387,72 @@ def estimate_order(order: dict[str, Any], *, rate_card: dict[str, Any] | None = 
         rows.append({"code": code, "name": name, "amount": money(amount), "basis": basis,
                      "quantity": str(qty), "unit": rate_unit, "unitPrice": str(unit_price), "rateSource": source})
 
-    def material_cost(text: str, parsed: tuple, usage: Decimal, code: str = "material") -> None:
+    def material_cost(text: str, parsed: tuple, usage: Decimal, code: str = "material",
+                      area_desc: str | None = None, factor: Decimal | None = None,
+                      apply_waste: bool = True) -> None:
         name, gsm, rate = parsed
-        amount_qty = usage * waste * gsm / 1000 if gsm is not None else usage * waste
+        effective_waste = waste if apply_waste else Decimal(1)
+        amount_qty = usage * effective_waste * gsm / 1000 if gsm is not None else usage * effective_waste
+        if factor is not None:
+            amount_qty *= factor
         price = decimal_value(rate.get("perKg", rate.get("perM2")))
+        desc = area_desc or f"{width}×{height} mm"
+        loss = f"损耗 {waste}" if apply_waste else "整张开料未另计损耗"
         add(code, "封面材料成本" if code == "cover_material" else "材料成本", amount_qty * price,
-            f"{text}；{width}×{height} mm；用量 {usage} m² × 损耗 {waste}", rate, amount_qty, "kg" if gsm is not None else "m²", price)
+            f"{text}；{desc}；用量 {usage} m² × {loss}", rate, amount_qty, "kg" if gsm is not None else "m²", price)
 
     cover_text = normalize_print_term("coverPaper", str(specs.get("coverPaper") or ""))
     cover = _paper(cover_text, card) if cover_text else None
     if family == "booklet" and cover_text and not cover:
         unknown.append(f"封面材料未标定：{cover_text}")
-    if family == "booklet" and cover:
-        cover_area = quantity * area * (Decimal(4) / sides).to_integral_value(rounding=ROUND_CEILING)
+    board_factor = decimal_value(board_spec["materialFactor"]) if board_spec else None
+    imp = category.get("imposition")
+    if imp:
+        # Imposed large-sheet stock is bought per whole sheet, so the sheet
+        # count carries the layout loss and wasteFactor does not stack on top.
+        imp_w = decimal_value(imp["sheetWidthMm"])
+        imp_h = decimal_value(imp["sheetHeightMm"])
+        sheet_area = imp_w * imp_h / Decimal(1000000)
+        fit_a = int(imp_w // width) * int(imp_h // height) if width and height else 0
+        fit_b = int(imp_w // height) * int(imp_h // width) if width and height else 0
+        max_up = max(fit_a, fit_b)
+        if max_up <= 0:
+            unknown.append(f"成品尺寸 {width}×{height} mm 超出拼版大纸 {imp['sheetWidthMm']}×{imp['sheetHeightMm']} mm 范围")
+            effective_up = 1
+        else:
+            effective_up = min(int(imp["perSheetUp"]), max_up)
+        # Distinct carbonless plies (CB/CFB/CF) cannot share the same parent sheet.
+        if family == "form":
+            per_ply_sheets = (quantity / Decimal(effective_up)).to_integral_value(rounding=ROUND_CEILING)
+            big_sheets = per_ply_sheets * Decimal(form_parts)
+            if unit == "本":
+                assumptions.append("联单按本计价时按每本基准印量估算，实际每本联数/份数（如 50 份/本）以供应商报价口径为准。")
+            if sides == Decimal(2):
+                assumptions.append("无碳复写纸背面含显色涂布，双面印刷需与供应商确认可印性与防蹭脏工艺。")
+        else:
+            big_sheets = (quantity * sheets / Decimal(effective_up)).to_integral_value(rounding=ROUND_CEILING)
+        assumptions.append("拼版按整张大纸开料计费，纸张损耗已含在开纸张数中，未另乘损耗系数。")
+        material_cost(str(material_text), material, big_sheets * sheet_area,
+                      area_desc=(f"拼版大纸 {imp['sheetName']} {imp['sheetWidthMm']}×{imp['sheetHeightMm']} mm"
+                                 f" 每张出 {effective_up} 个部分，共 {big_sheets} 张"),
+                      factor=board_factor, apply_waste=False)
+    elif family == "booklet" and cover:
+        # A booklet cover wrap always uses 2 finished-page areas of stock per copy
+        # regardless of whether it is printed single-sided or double-sided.
+        cover_area = quantity * area * Decimal(2)
         material_cost(str(material_text), material, max(Decimal(0), paper_area - cover_area))
         material_cost(cover_text, cover, cover_area, "cover_material")
     else:
-        material_cost(str(material_text), material, paper_area)
+        material_cost(str(material_text), material, paper_area, factor=board_factor)
     setup = decimal_value(print_rate["setup"])
     add("print_setup", "印刷准备费", setup, f"{mode}一次开机准备", print_rate, Decimal(1), "次", setup)
-    impressions = quantity * area * (pages if family == "booklet" else sides)
+    impressions = quantity * area * (pages if family == "booklet" else Decimal(form_parts) * sides if family == "form" else sides)
     run_price = decimal_value(print_rate["perM2"]) * colors
     add("print_run", "印刷运行费", impressions * run_price, f"{printing}；计印面积 {impressions} m²", print_rate, impressions, "m²·面", run_price)
+    batch = category.get("batchSetup")
+    if batch:
+        amount = decimal_value(batch["amount"])
+        add("batch_setup", "批次开机费", amount, "专机批次开机，每单一次，与数量无关", batch, Decimal(1), "批", amount)
     finishes, _ = _processes(order.get("finishing"))
     if not order.get("finishing"):
         assumptions.append("未填写表面工艺，当前按无表面工艺模拟；新增工艺会重新计价。")
@@ -298,10 +470,16 @@ def estimate_order(order: dict[str, Any], *, rate_card: dict[str, Any] | None = 
     post = []
     if binding and binding not in {"无需装订", "无", "无需"}:
         post.append(binding)
-    if family == "folded" and "folding" in covered:
-        post.append(str(specs["folding"]))
+    numbering_text = str(specs.get("numbering") or "").strip()
+    if family == "form" and numbering_text and not re.match(r"^(?:无|无需|不要|不需要|不用|否|不打号|不编号)", numbering_text):
+        post.append("打号")
+    if family == "folded" and "folding" in covered and folding_canonical:
+        post.append(folding_canonical)
     if family == "box":
-        post.extend(["模切", "糊盒"])
+        if product == "手提袋":
+            post.extend(["模切", "糊盒", "穿绳"])
+        else:
+            post.extend(["模切", "糊盒"])
     if family == "label":
         post.append("模切")
     if specs.get("cardCorners") and specs.get("cardCorners") not in {"直角", "无需", "无"}:
@@ -313,6 +491,30 @@ def estimate_order(order: dict[str, Any], *, rate_card: dict[str, Any] | None = 
         price = decimal_value(rate["perUnit"])
         add(f"binding:{process}", f"{process}后道费", decimal_value(rate["setup"]) + quantity * price,
             f"准备费 {rate['setup']} + {quantity} × {price}", rate, quantity, unit, price)
+    tier_rows = category.get("quantityTiers") or []
+    if tier_rows:
+        amount = Decimal(0)
+        prior_cap = Decimal(0)
+        parts: list[str] = []
+        first_source = None
+        for entry in tier_rows:
+            cap = entry.get("upTo")
+            upper = Decimal(cap) if cap is not None else None
+            span = max(Decimal(0), (min(quantity, upper) if upper is not None else quantity) - prior_cap)
+            if span > 0:
+                per_unit = decimal_value(entry["perUnit"])
+                amount += span * per_unit
+                parts.append(f"{span} × {per_unit}")
+                if first_source is None:
+                    first_source = entry if entry.get("sourceId") else category
+            if upper is not None:
+                prior_cap = upper
+            if quantity <= (upper if upper is not None else quantity):
+                break
+        if amount > 0:
+            add("tier_processing", "数量阶梯加工费", amount,
+                f"数量阶梯累进：{' + '.join(parts)}", first_source or category, quantity, unit,
+                amount / quantity if quantity else Decimal(0))
     pack = decimal_value(category["packingPerUnit"])
     add("packing", "常规包装费", quantity * pack, f"{quantity} × {pack}", category, quantity, unit, pack)
     # Sum rounded lines so the user can reproduce the displayed total exactly.

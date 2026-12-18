@@ -1,4 +1,4 @@
-# PrintOps v1.3.0 snapshot (upstream 11122313211/PrintOps@7226a25, synced 2026-11-01).
+# PrintOps v1.6.0 snapshot (upstream 11122313211/PrintOps@530c67f-dirty, synced 2026-12-18).
 """Compatibility field adapters for the provider-neutral connector registry.
 
 Bundled provider names are export presets, not authorized supplier integrations.
@@ -12,20 +12,20 @@ from dataclasses import dataclass, field
 from typing import Any, Mapping
 from uuid import uuid4
 
-from supplier_contract import CONTRACT_VERSION, UnknownProviderError
+from printops.supplier.contract import CONTRACT_VERSION, UnknownProviderError, get_default_registry
 
 SUPPLIER_PROFILE_VERSION = "2026.10.15"
 
 
 def invalid_export_dimensions(order: Mapping[str, Any]) -> list[str]:
     """Reject ambiguous physical units before a draft is called exportable."""
-    from unit_normalizer import dimension_values
+    from printops.domain.order_model import DIMENSION_SPEC_KEYS
+    from printops.domain.units import dimension_values
     values = {"size": order.get("size")}
     for key, value in (order.get("dimensions") or {}).items():
         values[f"dimensions.{key}"] = value
     specs = order.get("productSpecs") or {}
-    for key in ("boxSize", "boxSizeInner", "boxSizeOuter", "bagSize", "finishedSize", "expandedSize",
-                "dieCutSize", "packageSize", "packageInnerSize", "packageOuterSize"):
+    for key in DIMENSION_SPEC_KEYS:
         values[f"productSpecs.{key}"] = specs.get(key)
     for key, value in (order.get("measurements") or {}).items():
         if isinstance(value, dict):
@@ -39,8 +39,9 @@ def invalid_export_dimensions(order: Mapping[str, Any]) -> list[str]:
 
 
 def canonical_export_order(order: Mapping[str, Any]) -> dict[str, Any]:
-    from unit_normalizer import normalize_dimension, normalize_length
-    from measurement_model import parse_measurement, SEMANTICS
+    from printops.domain.order_model import DIMENSION_SPEC_KEYS, PACKAGE_DIMENSION_PRODUCTS
+    from printops.domain.units import normalize_dimension, normalize_length
+    from printops.domain.measurement import parse_measurement, SEMANTICS
 
     result = deepcopy(dict(order))
     if result.get("size"):
@@ -51,12 +52,10 @@ def canonical_export_order(order: Mapping[str, Any]) -> dict[str, Any]:
                                 for key, value in dimensions.items()}
     specs = result.get("productSpecs")
     if isinstance(specs, dict):
-        dimension_keys = ("boxSize", "boxSizeInner", "boxSizeOuter", "bagSize", "finishedSize",
-                          "expandedSize", "dieCutSize", "packageSize", "packageInnerSize", "packageOuterSize")
         for key, value in specs.items():
-            if isinstance(value, str) and key not in dimension_keys:
+            if isinstance(value, str) and key not in DIMENSION_SPEC_KEYS:
                 specs[key] = normalize_length(value)
-        for key in dimension_keys:
+        for key in DIMENSION_SPEC_KEYS:
             if specs.get(key):
                 specs[key] = normalize_dimension(specs[key])
     # Regenerate structured measurements from the normalized fields, instead of
@@ -67,9 +66,10 @@ def canonical_export_order(order: Mapping[str, Any]) -> dict[str, Any]:
             parsed = parse_measurement(value, SEMANTICS.get(key, key))
             if parsed:
                 measurements[key] = parsed
-    if result.get("size") and not measurements.get("finishedSize"):
+    if (result.get("size") and not measurements.get("finishedSize")
+            and result.get("productType") not in PACKAGE_DIMENSION_PRODUCTS):
         parsed = parse_measurement(result["size"], "finished")
-        if parsed:
+        if parsed and "depth" not in parsed:
             measurements["finishedSize"] = parsed
     # Structured-only orders are normalized by the same shared parser. Never
     # silently relabel numeric cm values as mm or lose the supplied dimension.
@@ -184,14 +184,16 @@ PLATFORMS = {provider_id: platform_metadata(provider_id) for provider_id in ADAP
 
 
 def list_platforms() -> list[dict[str, Any]]:
-    from supplier_connectors import REGISTRY
+    registry = get_default_registry()
+    entries = registry.list_metadata() if registry is not None else list(PLATFORMS.values())
     return [{"id": entry["providerId"], **entry, "supplierProfileVersion": SUPPLIER_PROFILE_VERSION}
-            for entry in REGISTRY.list_metadata()]
+            for entry in entries]
 
 
 def __getattr__(name: str) -> Any:
-    # Lazy compatibility alias avoids a circular import during registry startup.
+    # Compatibility alias backed by supplier_contract's inverted registry hook.
     if name == "REGISTRY":
-        from supplier_connectors import REGISTRY
-        return REGISTRY
+        registry = get_default_registry()
+        if registry is not None:
+            return registry
     raise AttributeError(name)

@@ -1,4 +1,4 @@
-# PrintOps v1.3.0 snapshot (upstream 11122313211/PrintOps@7226a25, synced 2026-11-01).
+# PrintOps v1.6.0 snapshot (upstream 11122313211/PrintOps@530c67f-dirty, synced 2026-12-18).
 """Product taxonomy and parameter knowledge for the print-order agent.
 
 The catalog is intentionally provider-neutral.  It is based on the public
@@ -24,13 +24,13 @@ CATALOG_SOURCE = "https://www.sd2000.com/"
 # Keep the knowledge revision independent from the application release.  An
 # order response carries this manifest so a later rule/catalog change can be
 # traced without storing or exposing any model credentials.
-KNOWLEDGE_VERSION = "2026.09.05"
+KNOWLEDGE_VERSION = "2026.11.21"
 KNOWLEDGE_MANIFEST: dict[str, Any] = {
     "version": KNOWLEDGE_VERSION,
     "schemaVersion": "1.0",
-    "lastReviewed": "2026-09-05",
+    "lastReviewed": "2026-11-21",
     "reviewCadenceDays": 90,
-    "nextReviewAt": "2026-12-04",
+    "nextReviewAt": "2027-02-19",
     "sources": [
         {
             "id": "sd2000-navigation",
@@ -47,6 +47,12 @@ KNOWLEDGE_MANIFEST: dict[str, Any] = {
             "id": "pricing-model-sample",
             "title": "示例价格参数表",
             "scope": "estimate_price 的量级参考（对应 rate card 来源 industry-standard-flow-2026-10）；基数为按通用工艺流程人工构造的示例数据，不构成任何供应商实价",
+        },
+        {
+            "id": "sd2000-listed-2026-11-21",
+            "title": "盛大印刷公开挂牌参考价实测记录",
+            "url": CATALOG_SOURCE,
+            "scope": "参考版市场参考价标定来源（对应 rate card 来源 sd2000-listed-2026-11-21）：产品详情页未登录挂牌价实测，覆盖名片/PVC展板/宣传单/不干胶/骑马订画册/卡盒六品类数量阶梯、工艺轴与口径实验；公开挂牌参考价非成交价、非供应商授权报价，证据与逐条口径见 docs/plan/sd2000-price-probe-2026-11-21.md",
         },
     ],
     "dimensionDefinitions": {
@@ -78,12 +84,23 @@ KNOWLEDGE_MANIFEST: dict[str, Any] = {
     },
 }
 
-# Compatibility facade; all monetary parameters live in a versioned JSON card.
-# This card is deliberately illustrative and is never a supplier price feed.
-from pricing_engine import load_rate_card
-
-PRICE_MODEL: dict[str, Any] = load_rate_card()
-PRICE_MODEL_VERSION = PRICE_MODEL["version"]
+# TD-09: Traceable industry risk rules surfaced by validate_order().
+INDUSTRY_RISK_RULES: tuple[dict[str, str], ...] = (
+    {
+        "id": "folding_creasing_cracking",
+        "title": "折页压痕线与深色实底折痕爆裂风险",
+        "sourceRef": "common-print-practice",
+        "message": "高克重纸张（≥200g/白卡纸）或满版深色实底折页在折叠处易出现爆裂露白，建议先压痕再折页并考虑覆膜保护。",
+        "suggestion": "包心折/三折内页建议预留 1~2mm 避让；高克重或深色满版请向印厂确认压痕线工艺与覆膜防爆裂。",
+    },
+    {
+        "id": "spot_color_trapping",
+        "title": "专色/烫印通道与套印线宽风险",
+        "sourceRef": "common-print-practice",
+        "message": "专色或金属烫印工艺需单独制版/设专色通道，细线条与反白小字容易出现套印露白或糊版。",
+        "suggestion": "请核对 Pantone 专色号、独立专色通道命名、叠印/陷印（trapping）及烫印最小线宽。",
+    },
+)
 
 # Review cadence for the knowledge base itself.  The manifest records when the
 # knowledge was last human-reviewed; ``knowledge_review_status`` turns that
@@ -92,10 +109,17 @@ PRICE_MODEL_VERSION = PRICE_MODEL["version"]
 # normalization); staleness here is a schedule, so it is derived from dates.
 REVIEW_CADENCE_DAYS = 90
 REVIEW_OVERDUE_GRACE_DAYS = 30
-RATE_CARD_PATH = Path(__file__).resolve().parent / "rate_cards" / "cn-local-reference.json"
+from printops.runtime.paths import DEFAULT_RATE_CARD as RATE_CARD_PATH
+
+# Compatibility facade; all monetary parameters live in a versioned JSON card.
+# Read directly from the versioned JSON file so this foundational catalog stays
+# decoupled from pricing_engine (fan-out = 0). Full schema validation happens in
+# pricing_engine.load_rate_card() and scripts/knowledge_review.py.
+PRICE_MODEL: dict[str, Any] = json.loads(RATE_CARD_PATH.read_text(encoding="utf-8"))
+PRICE_MODEL_VERSION = PRICE_MODEL["version"]
 
 
-def _rate_card_expiry(today: date) -> dict[str, Any]:
+def _rate_card_expiry(today: date, rate_card_loader: Any = None) -> dict[str, Any]:
     """Read the active rate card's validity window without raising.
 
     Any read/parse/field error degrades to ``status="unknown"`` so freshness
@@ -106,7 +130,8 @@ def _rate_card_expiry(today: date) -> dict[str, Any]:
                             "effectiveFrom": None, "expiresAt": None,
                             "daysUntilExpiry": None, "status": "unknown"}
     try:
-        card = json.loads(RATE_CARD_PATH.read_text(encoding="utf-8"))
+        card = (rate_card_loader() if callable(rate_card_loader)
+                else json.loads(RATE_CARD_PATH.read_text(encoding="utf-8")))
         expires_at = date.fromisoformat(str(card["expiresAt"]))
     except (OSError, ValueError, KeyError, TypeError):
         return info
@@ -120,7 +145,7 @@ def _rate_card_expiry(today: date) -> dict[str, Any]:
     return info
 
 
-def knowledge_review_status(today: date | None = None) -> dict[str, Any]:
+def knowledge_review_status(today: date | None = None, *, rate_card_loader: Any = None) -> dict[str, Any]:
     """Return the review freshness of the knowledge base and active rate card.
 
     ``status`` is "ok" while ``today`` is earlier than
@@ -155,7 +180,7 @@ def knowledge_review_status(today: date | None = None) -> dict[str, Any]:
         "declaredNextReviewAt": str(KNOWLEDGE_MANIFEST.get("nextReviewAt") or ""),
         "status": status,
         "daysSinceReview": days_since,
-        "rateCard": _rate_card_expiry(today),
+        "rateCard": _rate_card_expiry(today, rate_card_loader=rate_card_loader),
     }
 
 
@@ -259,7 +284,7 @@ PRODUCT_CATALOG: dict[str, dict[str, Any]] = {
         "aliases": ["联单", "无碳联单", "送货单", "出库单", "票据"],
         "summary": "多联连续使用的办公单据，联数、复写顺序、编号和装订方式比普通宣传品更关键。",
         "parameters": [
-            {"key": "paperParts", "label": "联数", "required": True, "question": "需要二联、三联还是更多联？", "hint": "联数决定无碳纸组合和每联颜色。"},
+            {"key": "paperParts", "label": "联数", "required": True, "question": "需要二联、三联还是四联？", "hint": "联数决定无碳纸层数与计价展开，须为已标定联数档（二联/三联/四联），不自动换算。"},
             {"key": "numbering", "label": "流水号", "required": False, "question": "是否需要连续编号或打号码？", "hint": "编号需要确认起始号、位数和每联是否同步。"},
             {"key": "binding", "label": "装订方式", "required": False, "question": "需要胶头、装订线还是撕边？", "hint": "联单常见胶头或针式装订，不按书刊骑马钉处理。"},
         ],
@@ -319,7 +344,7 @@ PRODUCT_CATALOG: dict[str, dict[str, Any]] = {
         "aliases": ["纸杯", "咖啡杯", "饮料杯", "杯套"],
         "summary": "接触饮品的包装印刷品，容量、杯身材料、内淋膜和食品接触要求优先。",
         "parameters": [
-            {"key": "cupVolume", "label": "容量", "required": True, "question": "纸杯容量是多少毫升？", "hint": "常见 250ml、350ml、500ml，容量决定杯身刀模。"},
+            {"key": "cupVolume", "label": "容量", "required": True, "question": "纸杯容量是多少毫升？", "hint": "常见 250ml、350ml、500ml；计价按已标定容量档进行，不自动换算，容量决定杯身刀模。"},
             {"key": "cupMaterial", "label": "杯身材料", "required": True, "question": "需要单 PE、双 PE 或其他纸杯材料？", "hint": "食品接触场景要向供应商确认材料合规证明。"},
             {"key": "innerCoating", "label": "内淋膜", "required": True, "question": "内层是否需要防水淋膜？", "hint": "饮品纸杯通常需要内淋膜，具体以供应商规格为准。"},
         ],
@@ -353,8 +378,9 @@ PRODUCT_CATALOG: dict[str, dict[str, Any]] = {
         "category": "广告物料",
         "aliases": ["PVC", "PVC板", "雪弗板", "KT板", "展板"],
         "summary": "板材类展示品，板材厚度、尺寸、画面覆面和安装方式决定最终效果。",
+        "paperSpec": "displayMaterial",
         "parameters": [
-            {"key": "boardThickness", "label": "板材厚度", "required": True, "question": "板材需要 3mm、5mm 还是其他厚度？", "hint": "厚度影响挺度、重量和安装方式。"},
+            {"key": "boardThickness", "label": "板材厚度", "required": True, "question": "板材需要 3mm、5mm 还是 10mm？", "hint": "厚度影响挺度、重量和安装方式；计价按已标定厚度档（3mm/5mm/10mm）。"},
             {"key": "install", "label": "安装方式", "required": True, "question": "需要背胶、挂装、支架还是裱框？", "hint": "先定安装方式才能匹配板材和背面加工。"},
         ],
         "defaultBinding": "裁切 / 裱面",
@@ -388,7 +414,9 @@ GENERIC_PROFILE = {
 # can reject arbitrary model keys without breaking those documented semantics.
 PRODUCT_SPEC_EXTRAS: dict[str, set[str]] = {
     "包装盒": {"boxSizeInner", "boxSizeOuter"},
-    "名片": {"cardColor"},
+    "名片": {"cardColor", "bleed"},
+    "宣传册": {"bleed"},
+    "画册": {"bleed"},
     "手提袋": {"loadBearing", "boxStructure"},
     "信封封套": {"boxStructure"},
     "海报": {"displaySize"},
@@ -518,3 +546,56 @@ def parameter_state(order: dict[str, Any]) -> dict[str, Any]:
     profile["missing"] = missing
     profile["readiness"] = round((len(parameters) - len(missing)) / len(parameters) * 100) if parameters else 100
     return profile
+
+
+# Dialogue guidance metadata colocated with product specs (single source of truth).
+FIELD_QUESTIONS: dict[str, str] = {
+    "productType": "你想做哪一种印刷品？",
+    "quantity": "大约需要多少份？",
+    "size": "成品尺寸是多少？",
+    "paper": "对纸张有偏好吗？不确定可以选按效果推荐。",
+    "printing": "需要单面、双面还是黑白印刷？",
+    "deadline": "什么时候需要拿到成品？",
+}
+
+PRODUCT_SPEC_QUICK_REPLY_CHOICES: dict[str, list[tuple[str, str]]] = {
+    "folding": [("二折", "二折"), ("三折", "三折"), ("风琴折", "风琴折")],
+    "paperParts": [("二联", "二联"), ("三联", "三联"), ("四联", "四联")],
+    "boxStructure": [("天地盖", "天地盖"), ("抽屉盒", "抽屉盒"), ("折叠盒", "折叠盒")],
+    "labelMaterial": [("铜版不干胶", "铜版不干胶"), ("透明不干胶", "透明不干胶"), ("PET", "PET")],
+    "labelShape": [("方形", "方形"), ("圆形", "圆形"), ("异形", "异形")],
+    "cardType": [("智能卡", "智能卡"), ("人像证卡", "人像证卡"), ("滴胶卡", "滴胶卡")],
+    "cardThickness": [("0.38mm", "0.38mm"), ("0.76mm", "0.76mm"), ("其他厚度", "需确认卡片厚度")],
+    "hangHole": [("圆孔", "圆孔"), ("蝴蝶孔", "蝴蝶孔"), ("打孔", "打孔")],
+    "string": [("棉绳", "棉绳"), ("扁绳", "扁绳"), ("不需要配绳", "无需配绳")],
+    "bagMaterial": [("白卡纸", "白卡纸"), ("牛皮纸", "牛皮纸"), ("无纺布", "无纺布")],
+    "handle": [("棉绳", "棉绳"), ("扁绳", "扁绳"), ("丝带", "丝带")],
+    "cupMaterial": [("单 PE", "单 PE"), ("双 PE", "双 PE")],
+    "innerCoating": [("需要内淋膜", "需要内淋膜"), ("不需要内淋膜", "不需要内淋膜")],
+    "displayMaterial": [("背胶", "背胶"), ("灯片", "灯片"), ("车贴", "车贴")],
+    "install": [("墙面张贴", "墙面张贴"), ("裱板", "裱板"), ("打孔包边", "打孔包边")],
+    "boardThickness": [("3mm", "3mm"), ("5mm", "5mm"), ("10mm", "10mm")],
+}
+
+
+def field_question(key: str) -> str:
+    return FIELD_QUESTIONS[key]
+
+
+def field_quick_replies(key: str, default_unit: str = "份") -> list[dict[str, Any]]:
+    choices = {
+        "productType": [("宣传册", "宣传册"), ("折页", "折页"), ("名片", "名片"), ("包装盒", "包装盒")],
+        "quantity": [(f"100 {default_unit}", f"100 {default_unit}"),
+                     (f"500 {default_unit}", f"500 {default_unit}"),
+                     (f"1,000 {default_unit}", f"1000 {default_unit}")],
+        "size": [("A4", "A4"), ("A5", "A5"), ("210 × 285 mm", "210×285MM")],
+        "paper": [("按效果推荐", "待推荐"), ("157g 哑粉纸", "157g 哑粉纸"), ("250g 铜版纸", "250g 铜版纸")],
+        "printing": [("双面四色", "双面四色"), ("单面四色", "单面四色"), ("双面黑白", "双面黑白"), ("单面黑白", "单面黑白")],
+        "deadline": [("一周内", "一周内"), ("两周内", "两周内"), ("时间不紧", "时间不紧")],
+    }
+    return [{"label": label, "data": {key: value}} for label, value in choices.get(key, [])]
+
+
+def product_spec_quick_replies(key: str) -> list[dict[str, Any]]:
+    return [{"label": label, "data": {"productSpecs": {key: value}}}
+            for label, value in PRODUCT_SPEC_QUICK_REPLY_CHOICES.get(key, [])]

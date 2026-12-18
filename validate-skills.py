@@ -115,7 +115,7 @@ def check_skill(skill_dir: Path) -> None:
     for key in sorted(set(data) - KNOWN_KEYS - set(LEGACY_KEYS)):
         warn(f"frontmatter 含 DSH 不消费的键 {key}（会被忽略，别放关键语义）")
 
-    mentioned = {match.rstrip(".,;:、。）】") for match in RESOURCE_REF.findall(body + "\n" + "\n".join(data.values()))}
+    mentioned = {match.rstrip(".,;:、。）】/") for match in RESOURCE_REF.findall(body + "\n" + "\n".join(data.values()))}
     # 只校验本技能内部资源；指向别的技能或仓库的路径不在本技能职责范围。
     local_dirs = {d for d in RESOURCE_DIRS if (skill_dir / d).is_dir()}
     for relative in sorted(mentioned):

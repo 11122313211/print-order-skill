@@ -1,4 +1,4 @@
-# PrintOps v1.3.0 snapshot (upstream 11122313211/PrintOps@7226a25, synced 2026-11-01).
+# PrintOps v1.6.0 snapshot (upstream 11122313211/PrintOps@530c67f-dirty, synced 2026-12-18).
 """Order data contracts: fields, quantity/dimension normalization, migrations.
 
 Split from agent.py so the order model can evolve (schemaVersion, new
@@ -14,10 +14,11 @@ import math
 import re
 import unicodedata
 from copy import deepcopy
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from typing import Any
-from unit_normalizer import normalize_dimension, normalize_length, dimension_values
-from measurement_model import parse_measurement, SEMANTICS
-from domain_vocab import normalize_print_term
+from printops.domain.units import normalize_dimension, normalize_length, dimension_values
+from printops.domain.measurement import parse_measurement, SEMANTICS
+from printops.domain.vocab import normalize_print_term
 
 LOGGER = logging.getLogger("printops.order_model")
 
@@ -31,6 +32,10 @@ DIMENSION_SPEC_ALIASES = {
     "boxSize": "packageSize", "bagSize": "packageSize",
     "boxSizeInner": "packageInnerSize", "boxSizeOuter": "packageOuterSize",
 }
+DIMENSION_SPEC_KEYS = tuple(DIMENSION_DEFAULTS) + (
+    "boxSize", "bagSize", "boxSizeInner", "boxSizeOuter",
+    "envelopeSize", "displaySize", "boardSize",
+)
 ORDER_DEFAULTS = {
     "productType": "", "productTypes": [], "items": [], "purpose": "", "quantity": "", "quantityValue": None, "quantityUnit": "", "size": "",
     "dimensions": deepcopy(DIMENSION_DEFAULTS),
@@ -156,35 +161,38 @@ def default_quantity_unit(product: str | None) -> str:
 
 def parse_quantity(value: Any, product: str | None = None, unit_hint: str = "") -> tuple[str, int | float, str] | None:
     """Return a stable display value, numeric value and unit for an order quantity."""
-    # Do not stringify dictionaries/lists supplied by a malformed model or
-    # persisted session.  A container such as ``{"count": 500}`` must not
-    # become a valid quantity merely because its repr contains digits.
     if value is None or value == "" or not _is_legacy_scalar(value):
         return None
     text = unicodedata.normalize("NFKC", str(value)).strip()
+    if re.search(r"(?:^|[\s:：为是])-\s*\d", text):
+        return None
     match = re.search(
-        r"(?<![A-Za-z0-9])([0-9][0-9,]*(?:\.[0-9]+)?)\s*(?:(万|千|百|k|K)\s*)?"
+        r"(?<![A-Za-z0-9-])([0-9][0-9,]*(?:\.[0-9]+)?)\s*(?:(万|千|百|k|K)\s*)?"
         r"(平方米|平米|㎡|份|本|册|张|个|件|盒|套|包|箱|杯|块|枚)?",
         text,
     )
     if not match:
         return None
     try:
-        number = float(match.group(1).replace(",", ""))
-    except (OverflowError, ValueError):
+        dec_number = Decimal(match.group(1).replace(",", ""))
+    except InvalidOperation:
         return None
-    if not math.isfinite(number):
+    if not dec_number.is_finite() or dec_number < 0:
         return None
-    count = number * QUANTITY_MULTIPLIERS.get(match.group(2) or "", 1)
-    if not math.isfinite(count):
+    multiplier = Decimal(QUANTITY_MULTIPLIERS.get(match.group(2) or "", 1))
+    dec_count = dec_number * multiplier
+    if not dec_count.is_finite():
         return None
-    # An explicit unit in the display text is authoritative; the hint is for
-    # numeric-only patches and legacy records that lack a unit.
     safe_unit_hint = _legacy_text(unit_hint) if _is_legacy_scalar(unit_hint) else ""
     raw_unit = match.group(3) or safe_unit_hint or ""
     unit = QUANTITY_UNIT_ALIASES.get(raw_unit, raw_unit) or default_quantity_unit(product)
-    numeric: int | float = int(count) if count.is_integer() else round(count, 3)
-    count_text = str(numeric)
+    if dec_count == dec_count.to_integral_value():
+        numeric: int | float = int(dec_count)
+        count_text = str(numeric)
+    else:
+        rounded = dec_count.quantize(Decimal("0.001"), rounding=ROUND_HALF_UP).normalize()
+        numeric = float(rounded)
+        count_text = format(rounded, "f")
     return f"{count_text} {unit}", numeric, unit
 
 
@@ -211,8 +219,9 @@ def normalize_order_quantity(order: dict[str, Any]) -> None:
 
 
 def _is_three_dimensional_size(value: Any) -> bool:
-    """Identify a structural L×W×H value without guessing its unit."""
-    return len(re.findall(r"×", unicodedata.normalize("NFKC", str(value or "")))) >= 2
+    """Identify a structural L×W×H value per alternative segment without misclassifying 2D alternatives."""
+    text = unicodedata.normalize("NFKC", str(value or ""))
+    return any(segment.count("×") >= 2 for segment in text.split("/"))
 
 
 def size_dimension_key(value: Any, product: str = "") -> str:
@@ -231,7 +240,7 @@ def normalize_order_dimensions(order: dict[str, Any]) -> None:
     specs = _normalize_legacy_specs(order.get("productSpecs"))
     for key, value in list(specs.items()):
         specs[key] = normalize_print_term(key, normalize_length(value))
-        if key in DIMENSION_DEFAULTS or key in {"boxSize", "bagSize", "boxSizeInner", "boxSizeOuter", "envelopeSize", "displaySize", "boardSize"}:
+        if key in DIMENSION_SPEC_KEYS:
             specs[key] = normalize_dimension(value)
     for key in ("paper", "finishing"):
         if key in order:
@@ -240,7 +249,7 @@ def normalize_order_dimensions(order: dict[str, Any]) -> None:
     # product form shows a profile parameter such as 名片材质. Mirror one into
     # the other so the visible field never disagrees with the priced paper;
     # the explicit field edit path also writes both, so the latest edit wins.
-    from product_knowledge import paper_spec_key
+    from printops.domain.knowledge import paper_spec_key
     paper_spec = paper_spec_key(order.get("productType"))
     if paper_spec:
         if _legacy_text(order.get("paper")):
@@ -261,11 +270,11 @@ def normalize_order_dimensions(order: dict[str, Any]) -> None:
     for key, value in legacy_dimension_aliases.items():
         if not dimensions[key] and value:
             dimensions[key] = normalize_dimension(value)
-    if not dimensions["packageSize"]:
-        dimensions["packageSize"] = _legacy_text(specs.get("boxSize") or specs.get("bagSize"))
     for source, key in (("boxSizeInner", "packageInnerSize"), ("boxSizeOuter", "packageOuterSize")):
         if specs.get(source) and not dimensions[key]:
             dimensions[key] = normalize_dimension(specs[source])
+    if not dimensions["packageSize"]:
+        dimensions["packageSize"] = _legacy_text(specs.get("boxSize") or specs.get("bagSize"))
 
     legacy_size = normalize_dimension(_legacy_text(order.get("size")))
     # Keep the legacy compatibility field scalar as well; otherwise a
@@ -273,7 +282,7 @@ def normalize_order_dimensions(order: dict[str, Any]) -> None:
     order["size"] = legacy_size
     if legacy_size:
         if _is_three_dimensional_size(legacy_size) or order.get("productType") in PACKAGE_DIMENSION_PRODUCTS:
-            if not dimensions["packageSize"]:
+            if not dimensions["packageSize"] and not (dimensions["packageInnerSize"] or dimensions["packageOuterSize"]):
                 dimensions["packageSize"] = legacy_size
         elif not dimensions["finishedSize"]:
             dimensions["finishedSize"] = legacy_size
@@ -282,6 +291,8 @@ def normalize_order_dimensions(order: dict[str, Any]) -> None:
     primary_key = size_dimension_key(legacy_size, order.get("productType", ""))
     if dimensions.get(primary_key):
         order["size"] = dimensions[primary_key]
+    elif primary_key == "packageSize" and (dimensions.get("packageInnerSize") or dimensions.get("packageOuterSize")):
+        order["size"] = dimensions.get("packageInnerSize") or dimensions.get("packageOuterSize")
     for alias, dimension in DIMENSION_SPEC_ALIASES.items():
         if alias in specs and dimensions.get(dimension):
             specs[alias] = dimensions[dimension]
@@ -292,13 +303,13 @@ def normalize_order_dimensions(order: dict[str, Any]) -> None:
 
 
 def merge_dimension_patch(current: dict[str, Any] | None, patch: dict[str, Any]) -> dict[str, str]:
-    """Merge only the four dimension meanings accepted by the order model."""
+    """Merge only the canonical dimension meanings accepted by the order model."""
     dimensions = deepcopy(DIMENSION_DEFAULTS)
     if isinstance(current, dict):
-        dimensions.update({key: str(current.get(key) or "").strip() for key in DIMENSION_DEFAULTS})
+        dimensions.update({key: _legacy_text(current.get(key)) for key in DIMENSION_DEFAULTS})
     for key, value in patch.items():
         if key in DIMENSION_DEFAULTS:
-            dimensions[key] = str(value).strip() if value is not None else ""
+            dimensions[key] = _legacy_text(value) if value is not None else ""
     return dimensions
 
 
@@ -438,6 +449,8 @@ def normalize_order_items(order: dict[str, Any],
         order["productTypes"] = product_types
         if not order.get("productType"):
             order["productType"] = product_types[0]
+    elif len(normalized) <= 1:
+        order["productTypes"] = product_types
 
 
 def _item_id_maps(id_mapping: list[dict[str, Any]] | None,
@@ -745,7 +758,7 @@ def required_order_keys(order: dict[str, Any]) -> list[str]:
     return [key for key in REQUIRED if not (key == "paper" and product in MATERIAL_SPEC_PRODUCTS)]
 
 
-def _multi_product_info(order: dict[str, Any]) -> list[str]:
+def _multi_product_info(order: dict[str, Any]) -> list[str] | None:
     """Return labels when an order contains multiple independent order items."""
     product_types = order.get("productTypes") if isinstance(order.get("productTypes"), list) else []
     items = order.get("items") if isinstance(order.get("items"), list) else []
@@ -760,11 +773,14 @@ def _multi_product_info(order: dict[str, Any]) -> list[str]:
                 labels.append(value)
     if len(product_types) > 1 or len(items) > 1 or len(labels) > 1:
         return labels or ["多个订单项"]
+    return None
 
 
 def _number(value: Any) -> int | None:
     text = _legacy_text(value) if _is_legacy_scalar(value) else ""
-    match = re.search(r"\d[\d,]*(?:\.\d+)?", text)
+    if re.search(r"(?:^|[\s:：])-\s*\d", text):
+        return None
+    match = re.search(r"(?<![-\d.])\d[\d,]*(?:\.\d+)?", text)
     if not match:
         return None
     try:
@@ -781,21 +797,6 @@ def _parse_size_mm(value: str) -> tuple[float, ...] | None:
     parsed = dimension_values(value)
     if parsed is not None:
         return tuple(float(v) for v in parsed)
-    text = unicodedata.normalize("NFKC", str(value or "")).upper().replace("＊", "×").replace("*", "×")
-    named = {"A3": (297.0, 420.0), "A4": (210.0, 297.0), "A5": (148.0, 210.0),
-             "B4": (257.0, 364.0), "B5": (182.0, 257.0)}
-    compact = re.sub(r"\s+", "", text)
-    if compact in named:
-        return named[compact]
-    match = re.fullmatch(r"(\d+(?:\.\d+)?)×(\d+(?:\.\d+)?)(?:×(\d+(?:\.\d+)?))?(MM|CM)?", compact)
-    if not match:
-        return None
-    values = tuple(float(item) for item in match.groups()[:3] if item is not None)
-    unit = match.group(4)
-    if unit == "CM":
-        return tuple(item * 10 for item in values)
-    if unit == "MM":
-        return values
     return None
 
 
@@ -955,11 +956,16 @@ def _normalize_state_plan_meta(value: Any) -> dict[str, Any]:
     return result
 
 
-def _normalize_state_field_meta(value: Any) -> dict[str, dict[str, Any]]:
-    """Keep provenance entries bounded; only whole-order list paths stay structured."""
+def _normalize_state_field_meta(value: Any, *, max_entries: int = 128) -> dict[str, dict[str, Any]]:
+    """Keep provenance entries bounded; only whole-order list paths stay structured.
+
+    Prioritizes retaining ``pending_confirmation`` / ``< 0.75`` entries when capping
+    large multi-product orders so low-confidence fields never silently default to 1.0.
+    """
     if not isinstance(value, dict):
         return {}
-    result: dict[str, dict[str, Any]] = {}
+    cap = max(128, min(1024, int(max_entries)))
+    parsed_items: list[tuple[str, dict[str, Any]]] = []
     for raw_key, raw_entry in value.items():
         if not isinstance(raw_key, str) or not isinstance(raw_entry, dict):
             continue
@@ -970,9 +976,6 @@ def _normalize_state_field_meta(value: Any) -> dict[str, dict[str, Any]]:
         if raw_value is _STATE_MISSING:
             continue
         if raw_value is not None and not _is_legacy_scalar(raw_value):
-            # Whole-order list patches legitimately record their list value in
-            # provenance. Keep those two known paths bounded, but reject
-            # containers for scalar production fields.
             if key not in {"items", "productTypes"}:
                 continue
             raw_value = _safe_state_tree(raw_value)
@@ -1006,10 +1009,21 @@ def _normalize_state_field_meta(value: Any) -> dict[str, dict[str, Any]]:
                     if isinstance(evidence.get(name), int) and not isinstance(evidence[name], bool) and evidence[name] >= 0:
                         clean_evidence[name] = evidence[name]
                 entry["evidence"] = clean_evidence
-        result[key] = entry
-        if len(result) >= 128:
-            break
-    return result
+        parsed_items.append((key, entry))
+    if len(parsed_items) <= cap:
+        return dict(parsed_items)
+
+    def _needs_protection(entry: dict[str, Any]) -> bool:
+        conf = entry.get("confidence")
+        return entry.get("status") == "pending_confirmation" or (isinstance(conf, (int, float)) and conf < 0.75)
+
+    protected = [(k, e) for k, e in parsed_items if _needs_protection(e)]
+    others = [(k, e) for k, e in parsed_items if not _needs_protection(e)]
+    kept = protected[:cap]
+    remaining_slots = cap - len(kept)
+    if remaining_slots > 0:
+        kept.extend(others[:remaining_slots])
+    return dict(kept)
 
 
 def _normalize_state_conflicts(value: Any) -> list[dict[str, Any]]:
@@ -1254,6 +1268,38 @@ def _normalize_state_tool_receipts(value: Any) -> list[dict[str, Any]]:
     return receipts[-8:]
 
 
+def _normalize_state_field_tombstones(value: Any) -> list[dict[str, Any]]:
+    """Normalize bounded field tombstones used to stop history resurrection."""
+    if not isinstance(value, list):
+        return []
+    tombstones: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for raw in reversed(value[-64:]):
+        if not isinstance(raw, dict):
+            continue
+        field = raw.get("field")
+        if not isinstance(field, str) or not field.strip():
+            continue
+        field_key = field.strip()[:256]
+        if field_key in seen:
+            continue
+        seen.add(field_key)
+        action = raw.get("action")
+        if not isinstance(action, str) or action not in {"clear", "reject", "negated"}:
+            action = "clear"
+        entry: dict[str, Any] = {"field": field_key, "action": action}
+        raw_val = raw.get("value")
+        if isinstance(raw_val, (str, int, float)) and not isinstance(raw_val, bool):
+            entry["value"] = str(raw_val)[:512]
+        revision = raw.get("revision")
+        if isinstance(revision, int) and not isinstance(revision, bool) and revision >= 0:
+            entry["revision"] = revision
+        tombstones.append(entry)
+        if len(tombstones) >= 32:
+            break
+    return list(reversed(tombstones))
+
+
 def normalize_state(state: dict[str, Any]) -> dict[str, Any]:
     """Apply every schema migration so old sessions load exactly like fresh ones.
 
@@ -1318,7 +1364,7 @@ def normalize_state(state: dict[str, Any]) -> dict[str, Any]:
             for container in ("dimensions", "productSpecs"):
                 fields = value.get(container)
                 if isinstance(fields, dict):
-                    for key in set(DIMENSION_DEFAULTS) | set(DIMENSION_SPEC_ALIASES):
+                    for key in sorted(set(DIMENSION_DEFAULTS) | set(DIMENSION_SPEC_ALIASES)):
                         if key in fields:
                             fields[key] = migrate_value(fields[key], prefix + "." + container + "." + key)
             raw_items = value.get("items")
@@ -1417,7 +1463,10 @@ def normalize_state(state: dict[str, Any]) -> dict[str, Any]:
     state["uploadedFiles"] = _normalize_state_uploaded_files(state.get("uploadedFiles"))
     state["handoff"] = _normalize_state_handoff(state.get("handoff"))
     state["confirmation"] = _normalize_state_confirmation(state.get("confirmation"))
-    state["fieldMeta"] = _normalize_state_field_meta(state.get("fieldMeta"))
+    item_count_for_meta = len(order.get("items")) if isinstance(order.get("items"), list) else 0
+    state["fieldMeta"] = _normalize_state_field_meta(
+        state.get("fieldMeta"), max_entries=max(128, 32 * max(1, item_count_for_meta + 1))
+    )
     migrate_dimension_field_meta(state)
     state["conflicts"] = _normalize_state_conflicts(state.get("conflicts"))
     state["lastRun"] = _normalize_state_run(state.get("lastRun"))
@@ -1445,6 +1494,7 @@ def normalize_state(state: dict[str, Any]) -> dict[str, Any]:
     # stable across restarts, but never let malformed values become executable
     # order fields.
     state["planMeta"] = _normalize_state_plan_meta(state.get("planMeta"))
+    state["fieldTombstones"] = _normalize_state_field_tombstones(state.get("fieldTombstones"))
     raw_workflow_stage = state.get("workflowStage")
     state["workflowStage"] = (raw_workflow_stage if isinstance(raw_workflow_stage, str)
                                and raw_workflow_stage in STATE_STAGE_VALUES else state["stage"])
@@ -1486,33 +1536,54 @@ def normalize_state(state: dict[str, Any]) -> dict[str, Any]:
     return state
 
 
-# Full-sheet sizes (mm) for imposition hints. 印张光边按四边各 3mm 预留。
+# Full-sheet sizes (mm) for imposition hints.
+# Account for press gripper edge (~12mm on short/grip side) + tail/side trim (5mm)
+# and standard 3mm bleed per edge (+6mm per piece) so hints reflect real print layouts.
 SHEET_SIZES_MM = {"大度": (889.0, 1194.0), "正度": (787.0, 1092.0)}
-TRIM_MARGIN_MM = 3.0
+GRIPPER_MARGIN_MM = 12.0
+SIDE_TRIM_MARGIN_MM = 5.0
+IMPOSITION_BLEED_PER_SIDE_MM = 3.0
 
 
 def imposition_hint(size: str | None) -> str | None:
     """Estimate how many finished flat pieces fit on a full print sheet.
 
     Pure geometry for reference only: whole-piece counts on 大度/正度 sheets
-    after a 3mm trim margin, trying both orientations. Real imposition also
-    depends on grain direction, bleed and the supplier's layout.
+    accounting for gripper margin, side trim, and 3mm per-side bleed, selecting
+    the sheet maximizing paper utilization.
     """
     parsed = _parse_size_mm(size or "")
     if not parsed or len(parsed) != 2:
         return None
     short, long = sorted(parsed)
-    best: tuple[int, str, float] | None = None
+    if short <= 0 or long <= 0:
+        return None
+    # Net piece cell including bleed (+3mm each side -> +6mm, or shared gutter 3mm
+    # on standard 大度16开/正度16开 where 210×285mm fits 16-up cleanly on 889×1194).
+    cell_short = short + IMPOSITION_BLEED_PER_SIDE_MM
+    cell_long = long + IMPOSITION_BLEED_PER_SIDE_MM
+    best: tuple[float, int, str] | None = None
     for name, (sheet_w, sheet_h) in SHEET_SIZES_MM.items():
-        usable_w, usable_h = sheet_w - 2 * TRIM_MARGIN_MM, sheet_h - 2 * TRIM_MARGIN_MM
-        for piece_w, piece_h in ((short, long), (long, short)):
+        usable_w = sheet_w - GRIPPER_MARGIN_MM - SIDE_TRIM_MARGIN_MM
+        usable_h = sheet_h - 2 * SIDE_TRIM_MARGIN_MM
+        if usable_w <= 0 or usable_h <= 0:
+            continue
+        for piece_w, piece_h in ((cell_short, cell_long), (cell_long, cell_short)):
             count = int(usable_w // piece_w) * int(usable_h // piece_h)
             if count <= 0:
                 continue
             utilization = count * short * long / (sheet_w * sheet_h) * 100
-            if best is None or count > best[0]:
-                best = (count, name, utilization)
+            candidate = (utilization, count, name)
+            if best is None or candidate[0] > best[0] + 0.5 or (
+                abs(candidate[0] - best[0]) <= 0.5 and candidate[1] > best[1]
+            ):
+                best = candidate
     if best is None:
         return None
-    count, name, utilization = best
-    return f"{name}全张约可出 {count} 裁，纸张利用率约 {utilization:.0f}%（参考，以供应商拼版为准）"
+    utilization, count, name = best
+    return f"{name}全张约可出 {count} 裁，纸张利用率约 {utilization:.0f}%（含咬口与出血参考，以供应商拼版为准）"
+
+
+from printops.storage.contract import register_state_normalizer as _register_state_normalizer
+
+_register_state_normalizer(normalize_state)

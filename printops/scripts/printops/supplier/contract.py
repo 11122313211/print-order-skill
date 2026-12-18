@@ -1,4 +1,4 @@
-# PrintOps v1.3.0 snapshot (upstream 11122313211/PrintOps@7226a25, synced 2026-11-01).
+# PrintOps v1.6.0 snapshot (upstream 11122313211/PrintOps@530c67f-dirty, synced 2026-12-18).
 """Supplier extension boundary; no network implementations or provider secrets.
 
 Applications register trusted connector instances at startup. Connector payloads
@@ -95,3 +95,24 @@ class RequestJournal(Protocol):
     def finish(self, key: str, result: dict[str, Any]) -> None: ...
     def get(self, key: str) -> dict[str, Any] | None: ...
     def append_audit(self, event: dict[str, Any]) -> None: ...
+
+
+@runtime_checkable
+class SupplierRegistry(Protocol):
+    """Read-only registry view shared across contract/adapter layers without cycles."""
+    def get(self, provider_id: str | None = None) -> SupplierConnector: ...
+    def list_metadata(self) -> list[dict[str, Any]]: ...
+
+
+_DEFAULT_REGISTRY: SupplierRegistry | None = None
+
+
+def register_default_registry(registry: SupplierRegistry) -> None:
+    """Register the process-wide supplier connector registry from the connector layer."""
+    global _DEFAULT_REGISTRY
+    _DEFAULT_REGISTRY = registry
+
+
+def get_default_registry() -> SupplierRegistry | None:
+    """Return the registered supplier connector registry, if initialized."""
+    return _DEFAULT_REGISTRY

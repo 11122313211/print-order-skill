@@ -1,4 +1,4 @@
-# PrintOps v1.3.0 snapshot (upstream 11122313211/PrintOps@7226a25, synced 2026-11-01).
+# PrintOps v1.6.0 snapshot (upstream 11122313211/PrintOps@530c67f-dirty, synced 2026-12-18).
 """Rule-based language perception: extract order fields from natural language.
 
 Split from agent.py.  ``perceive`` is the single entry point used by the
@@ -12,15 +12,15 @@ import unicodedata
 from copy import deepcopy
 from typing import Any
 
-from order_model import (DIMENSION_DEFAULTS, QUANTITY_CAPTURE,
+from printops.domain.order_model import (DIMENSION_DEFAULTS, QUANTITY_CAPTURE,
                          _is_three_dimensional_size,
                          normalize_order_dimensions, parse_quantity)
-from product_knowledge import alias_map, find_product
-from unit_normalizer import normalize_dimension, dimension_values
-from domain_vocab import normalize_print_term
+from printops.domain.knowledge import alias_map
+from printops.domain.units import normalize_dimension, dimension_values
+from printops.domain.vocab import normalize_print_term
 
-NEGATION = r"(?:不要|不需要|无需|不用|去掉|取消|不是|不)"
-NEGATABLE = r"(?:\d{2,3}\s*(?:g|克)\s*)?(?:铜版纸|哑粉纸|白卡纸|牛皮纸|特种纸|胶版纸|骑马钉|锁线胶装|胶装|装订|[AB]\s*-?\s*[0-6]|烫金|烫银|覆膜|哑膜|亮膜|双面|单面|四色|黑白)"
+NEGATION = r"(?:不要|不需要|无需|不用|去掉|取消|不是|不(?![错同干]))"
+NEGATABLE = r"(?:\d{2,4}\s*(?:g|克)\s*)?(?:铜版纸|哑粉纸|白卡纸|牛皮纸|特种纸|胶版纸|双胶纸|淋膜纸|无碳纸|骑马钉|锁线胶装|胶装|装订|[AB]\s*-?\s*[0-6]|烫金|烫银|覆膜|哑膜|亮膜|局部\s*UV|击凸|压凹|上光|双面|单面|四色|黑白)"
 
 
 def _positive_text(text):
@@ -31,17 +31,35 @@ def _positive_text(text):
 
 def _chinese_number(text):
     digits = dict(zip("零一二三四五六七八九两", (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 2)))
+    units = {"十": 10, "百": 100, "千": 1000}
     total = section = number = 0
+    last_unit = 0
+    saw_zero = False
     for char in text:
         if char in digits:
+            if char == "零":
+                saw_zero = True
             number = digits[char]
         elif char == "万":
-            total += (section + number) * 10000
+            total += (section + (number or 1 if not section else number)) * 10000
             section = number = 0
-        else:
-            section += (number or 1) * {"十": 10, "百": 100, "千": 1000}[char]
+            last_unit = 10000
+            saw_zero = False
+        elif char in units:
+            unit = units[char]
+            section += (number or 1) * unit
             number = 0
+            last_unit = unit
+            saw_zero = False
+    # Colloquial Chinese shorthand: "一千五" = 1500, "两万五" = 25000, "三百五" = 350.
+    if number and last_unit >= 100 and not saw_zero:
+        return total + section + number * (last_unit // 10)
     return total + section + number
+
+
+_APPROX_CN_QTY_RE = re.compile(
+    r"(?:[一二三四五六七八九两]{2}\s*[十百千万]|几[十百千万])(?=\s*(?:张|本|册|份|个|件|枚|套|箱|杯|块|盒|包|平方米|平米|㎡))"
+)
 
 
 def _quantity_text(text):
@@ -51,23 +69,51 @@ def _quantity_text(text):
         if before and (before[-1].isdigit() or before[-1] == "."):
             return match[0]
         return str(_chinese_number(match[0]))
-    return re.sub(r"[零一二三四五六七八九两十百千万]+(?=\s*(?:张|本|册|份|个|件|枚|套|箱|杯|块))", convert, text)
+    return re.sub(
+        r"[零一二三四五六七八九两十百千万]+(?=\s*(?:张|本|册|份|个|件|枚|套|箱|杯|块|盒|包|平方米|平米|㎡))",
+        convert, text,
+    )
+
+
+_ALIAS_ALTERNATION: "re.Pattern[str] | None" = None
+_ALIAS_PRODUCT_MAP: dict[str, str] | None = None
+
+
+def _alias_scan() -> tuple["re.Pattern[str]", dict[str, str]]:
+    """One combined alternation pass over the text (TD-28 S2 perf) instead of
+    one finditer sweep per alias; aliases are literal strings so the merged
+    pattern is behavior-equivalent, with longest-first priority matching the
+    old per-alias sort. Cached: alias_map() is a pure function of the fixed
+    PRODUCT_CATALOG."""
+    global _ALIAS_ALTERNATION, _ALIAS_PRODUCT_MAP
+    if _ALIAS_ALTERNATION is None:
+        aliases = sorted(alias_map(), key=len, reverse=True)
+        _ALIAS_ALTERNATION = re.compile("|".join(re.escape(alias) for alias in aliases), re.IGNORECASE)
+        _ALIAS_PRODUCT_MAP = {alias.lower(): product for alias, product in alias_map().items()}
+    return _ALIAS_ALTERNATION, _ALIAS_PRODUCT_MAP
 
 
 def _find_product_mentions(text: str) -> list[tuple[str, int, int]]:
     """Find non-overlapping catalog mentions so multi-product requests are explicit."""
     normalized = unicodedata.normalize("NFKC", text or "")
+    pattern, alias_to_product = _alias_scan()
     candidates = []
-    for alias, product in sorted(alias_map().items(), key=lambda item: len(item[0]), reverse=True):
-        for match in re.finditer(re.escape(alias), normalized, re.IGNORECASE):
-            if not _valid_product_mention(normalized, match.start(), match.end(), alias):
-                continue
-            candidates.append((match.start(), match.end(), product))
+    for match in pattern.finditer(normalized):
+        product = alias_to_product.get(match.group().lower())
+        if product is None:
+            continue
+        if not _valid_product_mention(normalized, match.start(), match.end(), match.group()):
+            continue
+        candidates.append((match.start(), match.end(), product))
     accepted: list[tuple[str, int, int]] = []
+    max_end = 0
     for start, end, product in sorted(candidates, key=lambda item: (item[0], -(item[1] - item[0]))):
-        if any(start < other_end and end > other_start for _, other_start, other_end in accepted):
+        # Candidates arrive by ascending start; skipping is exactly "this span
+        # overlaps some already-accepted span" ⇔ start < highest accepted end.
+        if start < max_end:
             continue
         accepted.append((product, start, end))
+        max_end = max(max_end, end)
     return sorted(accepted, key=lambda item: item[1])
 
 
@@ -77,7 +123,10 @@ def _valid_product_mention(text, start, end, alias):
     if alias.isascii() and ((start and text[start - 1].isascii() and text[start - 1].isalnum())
                              or (end < len(text) and text[end].isascii() and text[end].isalpha())):
         return False
-    return not re.search(rf"{NEGATION}\s*$", text[max(0, start - 6):start])
+    return not re.search(
+        rf"(?:算了\s*)?(?:不要|不需要|无需|不用|去掉|取消|不是|别|不做|不印|换掉|不)\s*(?:再)?\s*(?:做|印|制作)?\s*$",
+        text[max(0, start - 10):start],
+    )
 
 
 def perceive(text: str, allow_multi: bool = True, product_hint: str = "") -> tuple[dict[str, Any], dict[str, float]]:
@@ -92,6 +141,7 @@ def perceive(text: str, allow_multi: bool = True, product_hint: str = "") -> tup
     """
     # Normalize full-width input copied from design tools or IMEs first.
     original = unicodedata.normalize("NFKC", text or "")
+    has_approx_cn_qty = bool(_APPROX_CN_QTY_RE.search(_positive_text(original)))
     text = _quantity_text(_positive_text(original))
     data: dict[str, Any] = {}
     confidence: dict[str, float] = {}
@@ -104,26 +154,49 @@ def perceive(text: str, allow_multi: bool = True, product_hint: str = "") -> tup
     if product:
         data["productType"] = product
         confidence["productType"] = 0.92
+    elif re.search(r"天地盖|抽屉盒|折叠盒|飞机盒|开窗盒|书型盒|异型盒", text):
+        product = data["productType"] = "包装盒"
+        confidence["productType"] = 0.78
     spec_product = product or product_hint
     size_matches = _extract_sizes(text)
     size_spans = [(match.start(), match.end()) for match, _ in size_matches]
+    deadline_spans: list[tuple[int, int]] = []
+    deadline_match = re.search(
+        r"(今天|明天|后天|(?:[一二三四五六七八九十两]|\d+)\s*(?:个)?(?:工作日|周|星期|天(?!地|然|猫|气|使|堂|线|平|价))(?:后|内)?|本周[一二三四五六日天]?|下周[一二三四五六日天]?|月底|\d{1,2}月\d{1,2}日)",
+        text,
+    )
+    if deadline_match:
+        data["deadline"] = re.sub(r"\s+", "", deadline_match.group(1))
+        confidence["deadline"] = 0.85
+        deadline_spans.append((deadline_match.start(), deadline_match.end()))
     quantity_candidates: list[tuple[int, int, tuple[str, int | float, str], float]] = []
     explicit_quantity = re.search(
         rf"(?:数量|印刷量|印多少|做多少)\s*(?:改成|改为|调整为|为|是)?\s*{QUANTITY_CAPTURE}",
         text,
     )
+    explicit_qty_parsed = False
     if explicit_quantity:
         raw = "".join(item or "" for item in explicit_quantity.groups())
         parsed = parse_quantity(raw, spec_product, explicit_quantity.group(3) or "")
         if parsed:
             data["quantity"], data["quantityValue"], data["quantityUnit"] = parsed
-            confidence["quantity"] = 0.95
+            confidence["quantity"] = 0.68 if has_approx_cn_qty else 0.95
+            explicit_qty_parsed = True
+            quantity_candidates.append((explicit_quantity.start(1), explicit_quantity.end(1), parsed, confidence["quantity"]))
     for match in re.finditer(rf"(?:约|大约|需要|印刷|做)?\s*{QUANTITY_CAPTURE}", text):
-        # Dimension numbers (including B4's 4) are never quantities.
+        # Dimension numbers (including B4's 4) and deadline durations ("5个工作日") are never quantities.
         number_start, number_end = match.span(1)
         if any(start <= number_start and number_end <= end for start, end in size_spans):
             continue
+        if any(start <= number_start and number_end <= end for start, end in deadline_spans):
+            continue
+        # Reject negative numbers like "-500 张"
+        if number_start > 0 and text[number_start - 1] == "-":
+            continue
         unit = match.group(3) or match.group(2) or ""
+        # Skip temporal/version counters such as "3 个工作日" / "2 个版本" / "5 天"
+        if match.group(3) == "个" and re.match(r"^(?:工作日|星期|周|月|小时|分钟|版本|方案|阶段|步骤)", text[match.end(3):].lstrip()):
+            continue
         if match.group(3):
             # "500 包装盒": the captured 包 belongs to the product name,
             # not to the quantity. Undo the unit when an alias continues it.
@@ -135,18 +208,16 @@ def perceive(text: str, allow_multi: bool = True, product_hint: str = "") -> tup
         prefix_text = text[match.start():number_start]
         has_quantity_context = bool(re.search(r"(?:约|大约|需要|印刷|做|数量)\s*$", prefix_text))
         if (unit or has_quantity_context) and not next_chars.startswith(("x", "X", "×", "*", "\\")):
-            # When the captured unit was rejected as part of a product name
-            # ("500 包装盒"), parse the bare number so the category default
-            # unit applies instead of leaking "包".
             raw = match.group(0) if unit else (match.group(1) + (match.group(2) or ""))
             parsed = parse_quantity(raw, spec_product, match.group(3) if unit else "")
             if parsed:
-                data["quantity"], data["quantityValue"], data["quantityUnit"] = parsed
-                # An explicit unit is strong evidence; a bare number that
-                # merely follows "做/需要" is a guess the user must confirm.
-                confidence["quantity"] = (0.70 if re.search(r"大约|约", prefix_text) else
-                                          0.95 if (match.group(3) and unit) else (0.9 if match.group(2) else 0.72))
-                quantity_candidates.append((number_start, number_end, parsed, confidence["quantity"]))
+                grade = (0.68 if has_approx_cn_qty else
+                         0.70 if re.search(r"大约|约", prefix_text) else
+                         0.95 if (match.group(3) and unit) else (0.9 if match.group(2) else 0.72))
+                quantity_candidates.append((number_start, number_end, parsed, grade))
+                if not explicit_qty_parsed:
+                    data["quantity"], data["quantityValue"], data["quantityUnit"] = parsed
+                    confidence["quantity"] = grade
     if size_matches:
         normalized_sizes = []
         for _, size in size_matches:
@@ -193,24 +264,61 @@ def perceive(text: str, allow_multi: bool = True, product_hint: str = "") -> tup
         data["orientation"] = "横版"; confidence["orientation"] = 0.85
     elif re.search(r"竖版|竖向|纵向|直式", text):
         data["orientation"] = "竖版"; confidence["orientation"] = 0.85
-    paper_match = re.search(r"(\d{2,3})\s*(?:g|克)\s*(哑粉纸|铜版纸|白卡纸|牛皮纸|胶版纸)", text, re.I)
+    paper_alias_map = {
+        "双铜版纸": "铜版纸", "双面铜版纸": "铜版纸", "双铜纸": "铜版纸", "双铜": "铜版纸",
+        "单铜纸": "铜版纸", "单铜": "铜版纸",
+        "双胶纸": "胶版纸", "道林纸": "胶版纸",
+    }
+    paper_match = re.search(
+        r"(\d{2,4})\s*(?:g(?:/m[²2])?|gsm|克)\s*"
+        r"(哑粉纸|双面铜版纸|双铜版纸|双铜纸|双铜|单铜纸|铜版纸|白卡纸|牛皮纸|双胶纸|道林纸|胶版纸|轻型纸|特种纸|瓦楞纸|灰板|淋膜纸|无碳纸)",
+        text, re.I,
+    )
     if paper_match:
-        data["paper"] = f"{paper_match.group(1)}g {paper_match.group(2)}"
+        matched_paper = paper_alias_map.get(paper_match.group(2), paper_match.group(2))
+        data["paper"] = f"{paper_match.group(1)}g {matched_paper}"
         confidence["paper"] = 0.9
     else:
-        for item in ["特种纸", "牛皮纸", "白卡纸", "铜版纸", "哑粉纸", "胶版纸"]:
+        for item in ["特种纸", "瓦楞纸", "灰板", "轻型纸", "牛皮纸", "白卡纸", "双面铜版纸", "双铜版纸", "双铜纸", "双铜", "单铜纸", "铜版纸", "哑粉纸", "双胶纸", "道林纸", "胶版纸", "淋膜纸", "无碳纸"]:
             if item in text:
-                data["paper"] = item
+                data["paper"] = paper_alias_map.get(item, item)
                 confidence["paper"] = 0.75
                 break
-    if re.search(r"双面|两面", text):
-        data["printing"] = "双面黑白" if re.search(r"黑白|单色", text) else "双面四色"; confidence["printing"] = 0.85
-    elif re.search(r"单面.*?(?:四色|彩印)?", text):
-        data["printing"] = "单面黑白" if re.search(r"黑白|单色", text) else "单面四色"; confidence["printing"] = 0.85
-    elif "四色" in text or "彩色" in text or "彩印" in text:
-        data["printing"] = "四色印刷"; confidence["printing"] = 0.78
+    spot_match = re.search(r"(?:专色|pantone|潘通|白墨|金墨|银墨|4\+[123])", text, re.I)
+    spot_suffix = ""
+    if spot_match:
+        spot_token = spot_match.group(0)
+        if "白墨" in spot_token:
+            spot_suffix = "+白墨"
+        elif "金墨" in spot_token:
+            spot_suffix = "+金墨"
+        elif "银墨" in spot_token:
+            spot_suffix = "+银墨"
+        else:
+            spot_suffix = "+专色"
+    has_explicit_color = bool(re.search(r"四色|彩色|彩印|黑白|单色|cmyk|4\+4|4\+0|1\+1|1\+0|4\+[123]", text, re.I))
+    if re.search(r"(?<![A-Za-z0-9])4\+4(?![A-Za-z0-9])", text):
+        data["printing"] = "双面四色" + spot_suffix; confidence["printing"] = 0.9
+    elif re.search(r"(?<![A-Za-z0-9])4\+0(?![A-Za-z0-9])", text):
+        data["printing"] = "单面四色" + spot_suffix; confidence["printing"] = 0.9
+    elif re.search(r"(?<![A-Za-z0-9])1\+1(?![A-Za-z0-9])", text):
+        data["printing"] = "双面黑白" + spot_suffix; confidence["printing"] = 0.9
+    elif re.search(r"(?<![A-Za-z0-9])1\+0(?![A-Za-z0-9])", text):
+        data["printing"] = "单面黑白" + spot_suffix; confidence["printing"] = 0.9
+    elif re.search(r"双面|两面", text):
+        base_print = "双面黑白" if re.search(r"黑白|单色", text) else "双面四色"
+        data["printing"] = base_print + spot_suffix
+        confidence["printing"] = 0.85 if (has_explicit_color or spot_suffix) else 0.72
+    elif re.search(r"单面", text):
+        base_print = "单面黑白" if re.search(r"黑白|单色", text) else "单面四色"
+        data["printing"] = base_print + spot_suffix
+        confidence["printing"] = 0.85 if (has_explicit_color or spot_suffix) else 0.72
+    elif re.search(r"四色|彩色|彩印|cmyk", text, re.I):
+        data["printing"] = "四色印刷" + spot_suffix; confidence["printing"] = 0.78
     elif "黑白" in text or "单色" in text:
-        data["printing"] = "单色印刷"; confidence["printing"] = 0.85
+        data["printing"] = "单色印刷" + spot_suffix; confidence["printing"] = 0.85
+    elif spot_suffix:
+        data["printing"] = "专色印刷"; confidence["printing"] = 0.72
     finish_names = ["哑膜", "亮膜", "覆膜", "烫金", "烫银", "局部UV", "局部 UV", "击凸", "压凹", "上光"]
     # The negation window must not cross punctuation, otherwise
     # "不要烫金，改哑膜" would negate the newly requested 哑膜 too.
@@ -221,15 +329,17 @@ def perceive(text: str, allow_multi: bool = True, product_hint: str = "") -> tup
         data["finishing"] = "无特殊工艺"; confidence["finishing"] = 0.85
     elif finishes:
         data["finishing"] = "、".join(dict.fromkeys(finishes)); confidence["finishing"] = 0.88
-    if re.search(rf"{NEGATION}.{{0,3}}装订", original):
+    if re.search(rf"{NEGATION}[^，,。；;！?！]{{0,3}}装订", original):
         data["binding"] = "无需装订"; confidence["binding"] = 0.95
     elif "骑马钉" in text:
         data["binding"] = "骑马钉"; confidence["binding"] = 0.88
     elif "锁线" in text:
         data["binding"] = "锁线胶装"; confidence["binding"] = 0.88
+    elif "胶头" in text:
+        data["binding"] = "胶头装订"; confidence["binding"] = 0.88
     elif "胶装" in text:
         data["binding"] = "胶装"; confidence["binding"] = 0.88
-    elif re.search(r"(?:不要|不需要|无需|不用|去掉|取消).{0,5}装订", text):
+    elif re.search(r"(?:不要|不需要|无需|不用|去掉|取消)[^，,。；;！?！]{0,5}装订", text):
         data["binding"] = "无需装订"; confidence["binding"] = 0.85
     if budget_match := re.search(r"预算\s*(?:控制在|不超过|约|为)?\s*([\d,]+)\s*[元块]", text):
         data["budget"] = f"预算 ¥{budget_match.group(1).replace(',', '')}"
@@ -240,9 +350,6 @@ def perceive(text: str, allow_multi: bool = True, product_hint: str = "") -> tup
         data["budget"] = "优先视觉质感"; confidence["budget"] = 0.62
     elif re.search(r"赶|尽快|明天|后天|下周|三天|两天", text):
         data["budget"] = "优先交期"; confidence["budget"] = 0.7
-    if match := re.search(r"(今天|明天|后天|(?:[一二三四五六七八九十两]|\d+)\s*(?:个)?(?:工作日|周|星期|天)(?:后|内)?|本周[一二三四五六日天]?|下周[一二三四五六日天]?|月底|\d{1,2}月\d{1,2}日)", text):
-        data["deadline"] = re.sub(r"\s+", "", match.group(1))
-        confidence["deadline"] = 0.85
     if "宣传" in text or "推广" in text or "活动" in text:
         data["purpose"] = "品牌宣传"; confidence["purpose"] = 0.68
     platform_aliases = {"盛大": "shengda", "平台A": "platform_a", "平台 B": "platform_b", "平台B": "platform_b"}
@@ -251,9 +358,6 @@ def perceive(text: str, allow_multi: bool = True, product_hint: str = "") -> tup
             data["platform"] = platform
             confidence["platform"] = 0.95
             break
-    if not product and re.search(r"天地盖|抽屉盒|折叠盒|飞机盒|开窗盒", text):
-        product = data["productType"] = "包装盒"
-        confidence["productType"] = 0.78
     specs = _extract_product_specs(text, spec_product, data.get("size", ""))
     if specs:
         data["productSpecs"] = specs
@@ -288,18 +392,39 @@ def perceive(text: str, allow_multi: bool = True, product_hint: str = "") -> tup
                 separators = list(re.finditer(r"[，,;；、]|以及|和|另做|另外", between))
                 boundaries.append(prev_end + separators[-1].end() if separators else next_start)
             boundaries.append(len(text))
-            items = []
+            items: list[dict[str, Any]] = []
             items_confidence: list[dict[str, float]] = []
+            product_to_idx: dict[str, int] = {}
             for index, (item_product, _start, _end) in enumerate(mentions):
                 item, item_confidence = perceive(text[boundaries[index]:boundaries[index + 1]],
-                                                 allow_multi=False)
+                                                 allow_multi=False, product_hint=item_product)
                 item["productType"] = item_product
-                items.append(item)
-                items_confidence.append(item_confidence)
+                if item_product in product_to_idx:
+                    # Merge follow-up clauses referring to the same product instead of
+                    # spawning a duplicate ghost item.
+                    target_idx = product_to_idx[item_product]
+                    existing = items[target_idx]
+                    existing_conf = items_confidence[target_idx]
+                    for k, v in item.items():
+                        if k == "productType" or v in (None, "", {}, []):
+                            continue
+                        if k == "productSpecs" and isinstance(v, dict):
+                            existing.setdefault("productSpecs", {}).update(v)
+                        elif k == "dimensions" and isinstance(v, dict):
+                            existing.setdefault("dimensions", {}).update({dk: dv for dk, dv in v.items() if dv})
+                        else:
+                            existing[k] = deepcopy(v)
+                    for ck, cv in item_confidence.items():
+                        if ck != "productType":
+                            existing_conf[ck] = cv
+                else:
+                    product_to_idx[item_product] = len(items)
+                    items.append(item)
+                    items_confidence.append(item_confidence)
             # Each clause has already parsed its own quantities. Reassigning
             # a second quantity to another product would leak a correction or
             # unresolved alternative across items.
-            shared_markers = list(re.finditer(r"都|统一|全部|均", text))
+            shared_markers = list(re.finditer(r"(?<![成首大古])都|统一|全部|均", text))
             shared = {}
             shared_confidence = {}
             for marker in shared_markers:
@@ -338,7 +463,7 @@ def perceive(text: str, allow_multi: bool = True, product_hint: str = "") -> tup
                         if re.search(r"还是|或者|或是|二选一|待定", part)]
         uncertain_fields = set()
         for part in alternatives:
-            papers = set(re.findall(r"特种纸|牛皮纸|白卡纸|铜版纸|哑粉纸|胶版纸", part))
+            papers = set(re.findall(r"特种纸|牛皮纸|白卡纸|铜版纸|哑粉纸|胶版纸|淋膜纸|无碳纸", part))
             weights = set(re.findall(r"\d{2,3}\s*(?:g|克)", part, re.I))
             if len(papers) > 1 or len(weights) > 1 or re.search(r"纸.*待定", part):
                 uncertain_fields.add("paper")
@@ -381,32 +506,23 @@ def _extract_product_specs(text: str, product: str, size: str) -> dict[str, str]
         elif re.search(r"张装|按张", text):
             specs["labelFormat"] = "张装"
 
-    def set_if(pattern: str, key: str, value: str | None = None, flags: int = re.I) -> None:
-        match = re.search(pattern, text, flags)
-        if match:
-            specs[key] = value or match.group(1)
-
-    fold = re.search(r"(二折|三折|四折|对折|风琴折|荷包折|卷折)", text)
+    fold = re.search(r"(二折|三折|四折|对折|风琴折|荷包折|包心折|关门折|卷折)", text)
     if fold:
         specs["folding"] = fold.group(1)
     parts = re.search(r"([二三四五六])\s*联", text)
     if parts:
         specs["paperParts"] = f"{parts.group(1)}联"
-    if re.search(r"流水号|连续编号|打号码|编号", text):
-        specs["numbering"] = "需要连续编号"
-    if re.search(r"(?:不要|不需要|无需|不用).{0,4}(?:编号|流水号)", text):
+    # Negative first: "不打号" must not fall through to the positive trigger.
+    if re.search(r"(?:不要|不需要|无需|不用|不).{0,4}(?:编号|流水号|打号)", text):
         specs["numbering"] = "不需要编号"
+    elif re.search(r"流水号|连续编号|打号码?|编号", text):
+        specs["numbering"] = "需要连续编号"
 
     structure = re.search(r"(天地盖|抽屉盒|折叠盒|飞机盒|书型盒|开窗盒|异型盒)", text)
     if structure:
         specs["boxStructure"] = structure.group(1)
     dimensions = [value for _, value in _extract_sizes(text)]
     three_dimensions = next((value for value in dimensions if value.count("×") >= 2), "")
-    if product == "包装盒" or structure:
-        if three_dimensions:
-            specs["boxSize"] = three_dimensions
-        if "刀模" in text or "刀线" in text:
-            specs["dieCut"] = "需确认刀模文件" if re.search(r"没有|无|未有|需要制作", text) else "已有/提供刀模文件"
     if product == "包装盒":
         # 内/外尺寸语义必须显式记录：糊盒刀模以内尺寸为准，尺寸数值相同
         # 而语义不同会直接改变成品。
@@ -416,6 +532,11 @@ def _extract_product_specs(text: str, product: str, size: str) -> dict[str, str]
             specs["boxSizeInner"] = inner
         if outer:
             specs["boxSizeOuter"] = outer
+    if product == "包装盒" or structure:
+        if three_dimensions and not (specs.get("boxSizeInner") and specs.get("boxSizeOuter")):
+            specs["boxSize"] = three_dimensions
+        if "刀模" in text or "刀线" in text:
+            specs["dieCut"] = "需确认刀模文件" if re.search(r"没有|无|未有|需要制作", text) else "已有/提供刀模文件"
     if product == "手提袋" and three_dimensions:
         specs["bagSize"] = three_dimensions
     if product == "信封封套" and size:
@@ -455,8 +576,8 @@ def _extract_product_specs(text: str, product: str, size: str) -> dict[str, str]
     elif product == "纸杯" and "淋膜" in text:
         specs["innerCoating"] = "需要内淋膜"
 
-    display_material = next((term for term in ["背胶", "灯片", "车贴", "灯布", "相纸", "写真布", "KT板", "刀刮布", "PVC"] if term.lower() in text.lower()), "")
-    if display_material and product in {"海报", "喷画"}:
+    display_material = next((term for term in ["背胶", "灯片", "车贴", "灯布", "相纸", "写真布", "KT板", "刀刮布", "PVC板", "PVC"] if term.lower() in text.lower()), "")
+    if display_material and product in {"海报", "喷画", "PVC"}:
         specs["displayMaterial"] = display_material
     if product == "PVC":
         thickness = re.search(r"(?:板材厚度|厚度|PVC)\s*[:：]?\s*(\d+(?:\.\d+)?)\s*(?:mm|毫米)", text, re.I)
@@ -487,8 +608,19 @@ def _extract_product_specs(text: str, product: str, size: str) -> dict[str, str]
         string = re.search(r"(棉绳|扁绳|丝带|尼龙绳|别针|配绳)", text)
         if string: specs["string"] = string.group(1)
     if "出血" in text and product in {"单页", "折页", "名片", "宣传册", "画册"}:
-        bleed = re.search(r"出血\s*(\d+(?:\.\d+)?)\s*(?:mm|毫米)?", text, re.I)
-        specs["bleed"] = f"{bleed.group(1)}mm" if bleed else "需确认出血"
+        if re.search(r"(?:无|没有|不要|不需要|无需|不留)出血", text):
+            specs["bleed"] = "无出血"
+        else:
+            bleed = re.search(r"出血\s*(\d+(?:\.\d+)?)\s*(mm|毫米|cm|厘米)?", text, re.I)
+            if bleed:
+                bval = float(bleed.group(1))
+                bunit = (bleed.group(2) or "mm").lower()
+                if bunit in {"cm", "厘米"}:
+                    bval *= 10
+                bstr = str(int(bval)) if bval.is_integer() else f"{bval:.2f}".rstrip("0").rstrip(".")
+                specs["bleed"] = f"{bstr}mm"
+            else:
+                specs["bleed"] = "需确认出血"
     opening = re.search(r"(上开口|侧开口|自封|胶条封口|不干胶封口)", text)
     if opening and product == "信封封套":
         specs["opening"] = opening.group(1)
@@ -506,12 +638,12 @@ def _extract_sizes(text: str) -> list[tuple[re.Match[str], str]]:
     # One-digit dimensions matter for small labels/stickers (e.g. 5×5cm);
     # the × separator keeps them distinct from quantities.
     dimension = (
-        rf"\d{{1,6}}(?:\.\d+)?\s*(?:mm|毫米|cm|厘米|inch|in|英寸)?\s*{separator}\s*"
-        rf"\d{{1,6}}(?:\.\d+)?\s*(?:mm|毫米|cm|厘米|inch|in|英寸)?"
-        rf"(?:\s*{separator}\s*\d{{1,6}}(?:\.\d+)?\s*(?:mm|毫米|cm|厘米|inch|in|英寸)?)?"
+        rf"\d{{1,6}}(?:\.\d+)?\s*(?:mm|毫米|cm|厘米|m(?![a-z])|米|inch|in|英寸)?\s*{separator}\s*"
+        rf"\d{{1,6}}(?:\.\d+)?\s*(?:mm|毫米|cm|厘米|m(?![a-z])|米|inch|in|英寸)?"
+        rf"(?:\s*{separator}\s*\d{{1,6}}(?:\.\d+)?\s*(?:mm|毫米|cm|厘米|m(?![a-z])|米|inch|in|英寸)?)?"
     )
     pattern = re.compile(
-        rf"(?<![A-Za-z0-9])(?:[AB]\s*-?\s*[0-6](?!\d)|{dimension})"
+        rf"(?<![A-Za-z0-9])(?:[AB]\s*-?\s*[0-6](?!\d)|(?:大|正)(?:16|32)开|{dimension})"
         rf"(?![A-Za-z0-9])",
         re.IGNORECASE,
     )

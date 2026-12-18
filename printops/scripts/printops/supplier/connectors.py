@@ -1,4 +1,4 @@
-# PrintOps v1.3.0 snapshot (upstream 11122313211/PrintOps@7226a25, synced 2026-11-01).
+# PrintOps v1.6.0 snapshot (upstream 11122313211/PrintOps@530c67f-dirty, synced 2026-12-18).
 """Trusted supplier registry, offline connectors, and a guarded transport seam.
 
 This module deliberately contains no HTTP client, URLs, credential discovery or
@@ -18,12 +18,13 @@ import time
 from typing import Any, Iterator, Mapping
 from uuid import uuid4
 
-from supplier_adapters import (ADAPTERS, DEFAULT_FIELD_MAP, PLATFORMS, SupplierAdapter,
-                               canonical_export_order, platform_metadata, invalid_export_dimensions)
-from supplier_contract import (CONTRACT_VERSION, MODES, OPERATIONS, HumanConfirmation,
+from printops.supplier.adapters import (ADAPTERS, DEFAULT_FIELD_MAP, PLATFORMS, SUPPLIER_PROFILE_VERSION,
+                               SupplierAdapter, canonical_export_order, platform_metadata,
+                               invalid_export_dimensions)
+from printops.supplier.contract import (CONTRACT_VERSION, MODES, OPERATIONS, HumanConfirmation,
                                RequestContext, RequestJournal, SupplierConnector,
                                SupplierTransport, TransportPolicy, UnknownProviderError,
-                               order_fingerprint, utc_now)
+                               order_fingerprint, register_default_registry, utc_now)
 
 
 class MemoryRequestJournal:
@@ -70,6 +71,7 @@ class SQLiteRequestJournal:
             raise ValueError("Use MemoryRequestJournal for transient storage")
         self.path = str(path)
         with self._connect() as db:
+            db.execute("PRAGMA journal_mode=WAL")
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS supplier_requests (
                     request_key TEXT PRIMARY KEY, fingerprint TEXT NOT NULL,
@@ -86,7 +88,6 @@ class SQLiteRequestJournal:
         # the handle to close before the file may be renamed or deleted.
         connection = sqlite3.connect(self.path, timeout=5)
         try:
-            connection.execute("PRAGMA journal_mode=WAL")
             with connection:
                 yield connection
         finally:
@@ -169,7 +170,10 @@ class ExportConnector:
                 "orderFingerprint": order_fingerprint(order)}
 
     def create_order_draft(self, order: Mapping[str, Any], context: RequestContext | None = None) -> dict[str, Any]:
-        return {**self.create_quote_draft(order, context), "requestId": f"draft-{uuid4().hex}", "type": "order_draft"}
+        draft = self.create_quote_draft(order, context)
+        if draft.get("status") == "blocked":
+            return {**draft, "type": "order_draft"}
+        return {**draft, "requestId": f"draft-{uuid4().hex}", "type": "order_draft"}
 
     def get_quote(self, request_id: str, context: RequestContext | None = None) -> dict[str, Any]:
         return self._unsupported("get_quote")
@@ -296,8 +300,8 @@ class GuardedTransportConnector(ExportConnector):
         return None
 
     def _once(self, operation: str, payload: Mapping[str, Any], key: str | None,
-              timeout: float, cancel_event: Event) -> dict[str, Any]:
-        if not self._slots.acquire(blocking=False):
+              timeout: float, cancel_event: Event, *, slot_acquired: bool = False) -> dict[str, Any]:
+        if not slot_acquired and not self._slots.acquire(blocking=False):
             return {"status": "busy", "sent": False, "reason": "transport_capacity"}
         queue: Queue[Any] = Queue(maxsize=1)
         def run() -> None:
@@ -347,11 +351,25 @@ class GuardedTransportConnector(ExportConnector):
         audit = {"providerId": self.adapter.platform_id, "operation": operation,
                  "orderFingerprint": fingerprint, "orderRevision": context.revision,
                  "idempotencyKey": key, "at": utc_now()}
+        slot_acquired = False
+        if write:
+            # Acquire capacity slot BEFORE claiming idempotency so a local
+            # busy rejection never poisons the durable journal for this key.
+            if not self._slots.acquire(blocking=False):
+                return {
+                    "status": "busy", "sent": False, "reason": "transport_capacity",
+                    "providerId": self.adapter.platform_id, "mode": self._metadata["mode"],
+                    "source": deepcopy(self._metadata["source"]), "updatedAt": utc_now(),
+                    "verified": bool(self._metadata.get("verified")),
+                }
+            slot_acquired = True
         try:
             if write:
                 claimed, prior = self.journal.claim(journal_key, fingerprint,
                     {"operation": operation, "revision": context.revision, "requestId": request_id})
                 if not claimed:
+                    self._slots.release()
+                    slot_acquired = False
                     if (prior["fingerprint"] != fingerprint or prior["revision"] != context.revision
                             or prior.get("requestId") != request_id):
                         return self._blocked("idempotency_conflict")
@@ -359,6 +377,8 @@ class GuardedTransportConnector(ExportConnector):
                             "requiresReconciliation": True}), "idempotent": True}
             self.journal.append_audit({**audit, "event": "started"})
         except Exception:
+            if slot_acquired:
+                self._slots.release()
             return self._blocked("audit_unavailable")
         cancel_event = Event()
         tracking = journal_key if write or key else f"read:{uuid4().hex}"
@@ -372,10 +392,17 @@ class GuardedTransportConnector(ExportConnector):
                 remaining = deadline - time.monotonic()
                 if remaining <= 0 or cancel_event.is_set():
                     break
-                result = self._once(operation, payload, key, min(self.policy.timeout_seconds, remaining), cancel_event)
+                result = self._once(
+                    operation, payload, key, min(self.policy.timeout_seconds, remaining),
+                    cancel_event, slot_acquired=slot_acquired,
+                )
+                slot_acquired = False  # _once worker's finally now owns release
                 result["attempts"] = attempt + 1
                 if result.get("status") not in {"timeout", "retryable_error"} or cancel_event.is_set():
                     break
+            if slot_acquired:
+                self._slots.release()
+                slot_acquired = False
             result.update({"providerId": self.adapter.platform_id, "mode": self._metadata["mode"],
                            "source": deepcopy(self._metadata["source"]), "updatedAt": utc_now(),
                            "verified": bool(self._metadata.get("verified"))})
@@ -471,3 +498,10 @@ REGISTRY = ConnectorRegistry(publish_legacy_view=True)
 for _adapter in list(ADAPTERS.values()):
     REGISTRY.register(ExportConnector(_adapter))
 REGISTRY.register(MockConnector())
+register_default_registry(REGISTRY)
+
+
+def list_platforms() -> list[dict[str, Any]]:
+    """List registered supplier platform metadata with profile version."""
+    return [{"id": entry["providerId"], **entry, "supplierProfileVersion": SUPPLIER_PROFILE_VERSION}
+            for entry in REGISTRY.list_metadata()]

@@ -5,17 +5,17 @@
 #   ./install.sh [目标技能根目录]
 #
 # 不带参数时依次安装到（存在即装）:
-#   ~/.agents/skills/printops-<版本>     ZCode 等遵循 .agents 约定的宿主
+#   ~/.agents/skills/printops-<版本>     ZCode / Antigravity 等遵循 .agents 约定的宿主
 #   ${CODEX_HOME:-~/.codex}/skills/...   Codex
 set -euo pipefail
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 src="$script_dir/printops"
-version="1.3.0"
+version="1.6.0"
 name="printops-$version"
 
 [ -f "$src/SKILL.md" ] || { echo "找不到 $src/SKILL.md，请在仓库根目录运行。" >&2; exit 1; }
-rm -rf -- "$src/scripts/__pycache__"   # 本地试跑留下的字节码缓存不进技能目录（与 publish.sh 打包排除一致）
+find "$src/scripts" -type d -name "__pycache__" -exec rm -rf -- {} + 2>/dev/null || true
 
 targets=()
 if [ -n "${1:-}" ]; then
@@ -27,7 +27,7 @@ if [ -n "${1:-}" ]; then
 else
   [ -d "$HOME/.agents/skills" ] || mkdir -p -- "$HOME/.agents/skills" 2>/dev/null || true
   [ -d "$HOME/.agents/skills" ] && targets+=("$HOME/.agents/skills")
-  codex_skills="${CODEX_HOME:-$HOME/.codex}/skills"
+  codex_skills="${CODEX_HOME:-~/.codex}/skills"
   if [ -d "$codex_skills" ]; then targets+=("$codex_skills"); fi
 fi
 
@@ -40,4 +40,4 @@ for base in "${targets[@]}"; do
   echo "已安装到 $base/$name"
 done
 
-echo "完成。重启宿主或新开会话后，说一句印刷需求（如"做500张A4名片"）即可触发。"
+echo "完成。重启宿主或新开会话后，说一句印刷需求（如“做500张A4宣传册”）即可触发。"

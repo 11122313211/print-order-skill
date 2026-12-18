@@ -1,6 +1,6 @@
-# PrintOps v1.3.0 snapshot (upstream 11122313211/PrintOps@7226a25, synced 2026-11-01).
+# PrintOps v1.6.0 snapshot (upstream 11122313211/PrintOps@530c67f-dirty, synced 2026-12-18).
 """Schema 2.0 physical dimensions; evidence stays outside this structure."""
-from unit_normalizer import dimension_values
+from printops.domain.units import dimension_values
 
 SEMANTICS = {
     "finishedSize": "finished", "expandedSize": "expanded", "dieCutSize": "die_cut",

@@ -2,12 +2,23 @@
 
 本文件基于 Git 提交历史整理，记录 `print-order-skill` 的重要功能演进与上游同步节点。
 
-## [Unreleased]
+## [1.6.0] - 2026-12-18
 
-### 工程维护
-- 新增 GitHub Actions CI 工作流（`.github/workflows/ci.yml`），自动运行 `python validate-skills.py` 与 `python tests/smoke_test.py`。
-- 新增 `.editorconfig` 统一代码风格与换行符规范（强制 `.sh` 脚本使用 `LF`）。
-- 整理发布历史至本 `CHANGELOG.md`，并在 `README.md` 中补充项目徽章、本地校验与测试说明及更新日志链接。
+### 新增与拓展（基于 PrintOps v1.6.0+ 开源内核）
+- **模块化引擎包快照迁移**：将 `printops/scripts/` 下旧版 12 个扁平快照迁移为原生包目录 `printops/scripts/printops/`（17 个上游核心模块 + 7 个 `__init__.py`，逻辑零改动，`paths.py` 自动寻址同级费率卡），同步 Schema 3.0 双口径参考费率卡 `cn-local-reference.json`（`2026.12.04`）与知识库 `2026.11.21`，覆盖**全 18 个品类条件计价**（含纸杯、联单、PVC 展板、拼版大纸开料、批次开机费与数量阶梯）。
+- **只读量价拐点与 What-If 试算（`simulate`）**：新增 `simulate` 子命令直连上游 `printops.pricing.simulator`，支持 5-6 档邻近/自定义印量单价模拟、自动识别"性价比拐点"（`sweetSpot`）以及纸张/工艺/装订/印式/页数/品类规格的只读差额试算，绝不修改原订单与版本号。
+- **纯标准库 `zlib` 深度 PDF 预检**：新增 `printops/scripts/pdf_scanner.py`，在有界防压缩炸弹预算内本地解压 `FlateDecode` 压缩对象流（`/ObjStm`、`/XRef`），提取逐页尺寸与横竖混排、结合旋转角的实测出血、疑似低分辨率图片及 `ICCBased`/PDF-X 颜色空间线索；`preflight` 透传订单 `pages` 与 `productType`，激活上游跨字段硬校验（订单页数一致性、画册奇数页预警、画册三边外切口出血豁免）并支持回写预检结果。
+- **字段治理与多格式交接增强**：
+  - 状态文件升级至 `schemaVersion = 2`（自动向后兼容 v1），引入 `orderId`、`revision`、`fieldTombstones`（防低置信推断重填）与 `production_fingerprint`（改单自动令旧交接单/确认/预检进入 `stale` 失效态）。
+  - `ingest` 接入上游 `perception_candidates`，记录原文证据引用并自动处理自然语言否定清除（如"不要300g铜版纸""不要覆膜"）。
+  - 新增 `clear`、`reject`、`confirm`（支持 `--field` 弱推断确认及用户明确核对后的本地 `--order` 确认）与只读 `review`（核对契约视图），`paper` 与品类材质镜像字段（`paper_spec_key`）双向联动。
+  - `handoff` 拓展支持 `--format md|json|csv` 多格式导出，CSV 审计表对齐上游 9 列结构，带 UTF-8 BOM 与电子表格公式注入防转义。
+- **行业风险规则升级**：透出上游画册页数奇偶/4倍数、参考书脊厚度估算与骑马钉/胶装预警、高克重/深色实底折页压痕爆裂、专色/烫金陷印与内外/展开尺寸几何自检。
+
+### 工程维护与许可证变更
+- **许可证同步变更（MIT → GNU AGPL-3.0）**：随上游 `PrintOps@530c67f` 将仓库 `LICENSE`、`README.md` 与 `SOURCE_INFO.txt` 统一更新为 `GNU AGPL-3.0 (AGPL-3.0-or-later)`。
+- **同步与校验工具链升级**：重写 `sync_upstream.py` 支持 AST 级包依赖闭包解析、`--working-tree`/`--head` 双模式、费率卡漂移检测、`PRINTOPS_UPSTREAM` 环境变量与旧版扁平模块清理；修复 `validate-skills.py` 目录引用尾部斜杠匹配；升级 `install.sh`（v1.6.0，递归清理 `__pycache__`）、`publish.sh`（跨平台 Python 探测）与 `tests/smoke_test.py` 全链路回归测试。
+- **文档与示例刷新**：更新 `printops/SKILL.md`、`README.md`、`printops/examples/full-order-flow.md`、`multi-product.md`，新增 `printops/examples/simulate-and-preflight.md`；补充 `.github/workflows/ci.yml` 与 `.editorconfig`。
 
 ---
 
